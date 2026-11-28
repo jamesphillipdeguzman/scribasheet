@@ -12,9 +12,11 @@ import re
 import tempfile
 import uuid
 import xml.etree.ElementTree as ET
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
+from urllib.parse import urlencode, urlsplit
 
 import httpx
 from PIL import Image
@@ -22,7 +24,7 @@ from pydantic import BaseModel, Field, ValidationError
 
 from app.core.config import (
     DEFAULT_GEMINI_VISION_MODEL,
-    GEMINI_VISION_FALLBACK_MODELS,
+    GEMINI_VISION_PREFERRED_MODELS,
     Settings,
     get_settings,
 )
@@ -47,6 +49,8 @@ PDF_VERIFICATION_RENDER_DPI = 200
 MAX_VERIFICATION_IMAGE_SIDE = 2400
 MAX_DIRECT_PDF_BYTES = 14 * 1024 * 1024
 MAX_DIRECT_PDF_PAGES = 100
+GEMINI_LIST_MODELS_URL = "https://generativelanguage.googleapis.com/v1beta/models"
+MAX_LIST_MODELS_PAGES = 10
 
 
 _NOTE_TYPE_QUARTERS: dict[str, float] = {
@@ -827,57 +831,81 @@ def _sanitize_ai_error_text(text: str, api_key: str) -> str:
     return cleaned
 
 
+def _strip_gemini_model_name(raw_model: str | None) -> str:
+    """Trim whitespace/slashes and strip leading 'models/' prefix or ':generateContent' suffix."""
+    cleaned = (raw_model or "").strip().strip("/")
+    while cleaned.lower().startswith("models/"):
+        cleaned = cleaned[len("models/") :].strip().strip("/")
+    if cleaned.lower().endswith(":generatecontent"):
+        cleaned = cleaned[: -len(":generatecontent")].strip().strip("/")
+    return cleaned
+
+
 def _normalize_gemini_model_name(raw_model: str | None) -> str:
     """Normalize a configured Gemini model identifier and supply the single default when empty."""
-    cleaned = (raw_model or "").strip()
-    if cleaned.lower().startswith("models/"):
-        cleaned = cleaned[len("models/") :].strip()
-    return cleaned or DEFAULT_GEMINI_VISION_MODEL
+    return _strip_gemini_model_name(raw_model) or DEFAULT_GEMINI_VISION_MODEL
 
 
-def _build_gemini_model_candidates(configured_model: str | None) -> list[str]:
-    """Return deduplicated model order: configured primary -> gemini-2.5-flash -> gemini-2.5-pro."""
-    primary = _normalize_gemini_model_name(configured_model)
-    ordered: list[str] = []
-    for candidate in (primary, *GEMINI_VISION_FALLBACK_MODELS):
-        norm = _normalize_gemini_model_name(candidate)
-        if norm and norm not in ordered:
-            ordered.append(norm)
-    return ordered
+def build_gemini_url(model: str) -> str:
+    """Build the normalized Gemini v1beta generateContent REST URL for ``model``."""
+    clean_model = _normalize_gemini_model_name(model)
+    return (
+        "https://generativelanguage.googleapis.com/v1beta/"
+        f"models/{clean_model}:generateContent"
+    )
 
 
-def _build_gemini_endpoint(model_name: str) -> str:
-    """Construct the Gemini v1beta generateContent REST endpoint URL."""
-    return f"https://generativelanguage.googleapis.com/v1beta/models/{_normalize_gemini_model_name(model_name)}:generateContent"
+def _sanitized_url_path(url: str) -> str:
+    """Return the URL path component without host or query parameters."""
+    return urlsplit(str(url or "")).path or "<unknown-path>"
 
 
-def _promote_model_candidate(candidates: list[str], working_model: str) -> None:
-    """Move ``working_model`` to the front so subsequent pages reuse it without re-hitting 404."""
-    if working_model in candidates and candidates[0] != working_model:
-        candidates.remove(working_model)
-        candidates.insert(0, working_model)
-
-
-def _extract_safe_error_snippet(resp: Any, api_key: str, max_len: int = 300) -> str:
-    """Extract a concise, secret-redacted HTTP error body snippet for diagnostic logs."""
-    raw_body = ""
-    raw_text = getattr(resp, "text", None)
-    if isinstance(raw_text, str) and raw_text.strip():
-        raw_body = raw_text
-    else:
-        json_fn = getattr(resp, "json", None)
-        if callable(json_fn):
-            try:
-                parsed = json_fn()
-                if parsed:
-                    raw_body = json.dumps(parsed, ensure_ascii=True)
-            except Exception:
-                raw_body = ""
-    collapsed = re.sub(r"\s+", " ", raw_body).strip()
+def _extract_google_error_message(resp: Any, api_key: str, max_len: int = 240) -> str:
+    """Extract a redacted, truncated Google JSON error.message or fallback response snippet."""
+    raw_msg = ""
+    json_fn = getattr(resp, "json", None)
+    if callable(json_fn):
+        try:
+            parsed = json_fn()
+            if isinstance(parsed, dict):
+                err = parsed.get("error")
+                if isinstance(err, dict) and err.get("message"):
+                    raw_msg = str(err.get("message"))
+                elif parsed:
+                    raw_msg = json.dumps(parsed, ensure_ascii=True)
+        except Exception:
+            raw_msg = ""
+    if not raw_msg:
+        raw_text = getattr(resp, "text", None)
+        if isinstance(raw_text, str) and raw_text.strip():
+            raw_msg = raw_text
+    collapsed = re.sub(r"\s+", " ", raw_msg).strip()
     sanitized = _sanitize_ai_error_text(collapsed, api_key)
     if len(sanitized) > max_len:
         return sanitized[: max_len - 3].rstrip() + "..."
     return sanitized or "<empty response body>"
+
+
+def _log_gemini_http_diagnostic(
+    *,
+    operation: str,
+    model: str,
+    status_code: int,
+    url: str,
+    resp: Any,
+    api_key: str,
+) -> str:
+    """Log safe HTTP 400/404 diagnostics (no API keys, headers, image bytes, or payloads)."""
+    msg = _extract_google_error_message(resp, api_key)
+    logger.warning(
+        "Gemini %s HTTP %d: model=%s path=%s message=%s",
+        operation,
+        status_code,
+        model,
+        _sanitized_url_path(url),
+        msg,
+    )
+    return msg
 
 
 def _normalize_image_file(src_path: Path, out_img: Path, *, max_side: int) -> Path:
@@ -1563,32 +1591,170 @@ def _build_page_verification_prompt(
     )
 
 
-def _is_not_found_400_payload(resp: Any) -> bool:
-    """Return True only when an HTTP 400 body explicitly carries Gemini error.status == NOT_FOUND."""
-    json_fn = getattr(resp, "json", None)
-    if not callable(json_fn):
-        return False
-    try:
-        parsed = json_fn()
-    except Exception:
-        return False
-    if isinstance(parsed, dict):
-        err = parsed.get("error")
-        if isinstance(err, dict) and str(err.get("status") or "").strip().upper() == "NOT_FOUND":
-            return True
-    return False
+class _GeminiDiscoveryError(ValueError):
+    """Raised when Gemini ListModels discovery fails or returns invalid data."""
+
+
+@dataclass
+class _GeminiSessionState:
+    """Tracks the active Gemini model and ensures ListModels is invoked at most once per run."""
+
+    active_model: str
+    discovery_attempted: bool = False
+
+
+def _parse_gemini_version(model_name: str) -> tuple[int, ...]:
+    """Extract numeric Gemini version tuple (e.g. 'gemini-2.5-flash' -> (2, 5))."""
+    match = re.search(r"gemini-(\d+(?:\.\d+)*)", (model_name or "").lower())
+    if not match:
+        return ()
+    return tuple(int(part) for part in match.group(1).split("."))
+
+
+def _is_image_capable_metadata(entry: dict[str, Any]) -> bool:
+    """Reject models whose metadata explicitly declares input modalities without image support."""
+    for key in ("supportedInputModalities", "inputModalities"):
+        raw_mods = entry.get(key)
+        if isinstance(raw_mods, list) and raw_mods:
+            normalized_mods = {str(m).strip().upper() for m in raw_mods if m}
+            return "IMAGE" in normalized_mods or "MODALITY_IMAGE" in normalized_mods
+    return True
+
+
+def _select_discovered_gemini_models(
+    raw_models: list[Any],
+    *,
+    excluded_models: set[str],
+    require_direct_pdf: bool = False,
+) -> list[str]:
+    """Filter and rank ListModels entries supporting generateContent."""
+    eligible: list[str] = []
+    seen: set[str] = set()
+    unsupported_tokens = ("embedding", "aqa", "imagen", "veo", "tts")
+
+    for entry in raw_models:
+        if not isinstance(entry, dict):
+            continue
+        clean_name = _strip_gemini_model_name(str(entry.get("name") or ""))
+        if not clean_name or clean_name in seen or clean_name in excluded_models:
+            continue
+        low = clean_name.lower()
+        if not low.startswith("gemini-"):
+            continue
+        if any(tok in low for tok in unsupported_tokens):
+            continue
+        methods = entry.get("supportedGenerationMethods")
+        if not isinstance(methods, list) or "generateContent" not in methods:
+            continue
+        if not _is_image_capable_metadata(entry):
+            continue
+        if require_direct_pdf and not _model_supports_direct_pdf(clean_name):
+            continue
+        seen.add(clean_name)
+        eligible.append(clean_name)
+
+    preferred_index = {m: idx for idx, m in enumerate(GEMINI_VISION_PREFERRED_MODELS)}
+
+    def _sort_key(name: str) -> tuple[Any, ...]:
+        if name in preferred_index:
+            return (0, preferred_index[name], ())
+        low = name.lower()
+        family_rank = 1 if "flash" in low else (2 if "pro" in low else 3)
+        version = _parse_gemini_version(low)
+        desc_version = tuple(-v for v in (version + (0, 0, 0))[:4])
+        # Prefer stable releases over -lite / -preview / -exp when versions tie
+        stability_penalty = (
+            (1 if "lite" in low else 0),
+            (1 if any(tag in low for tag in ("preview", "exp", "experimental")) else 0),
+        )
+        return (1, family_rank, desc_version, stability_penalty, name)
+
+    eligible.sort(key=_sort_key)
+    return eligible
+
+
+def _discover_gemini_models(
+    client: Any,
+    *,
+    api_key: str,
+    excluded_models: set[str],
+    require_direct_pdf: bool = False,
+) -> list[str]:
+    """Call Google ListModels endpoint and return prioritized generateContent Gemini candidates."""
+    get_fn = getattr(client, "get", None)
+    if not callable(get_fn):
+        raise _GeminiDiscoveryError("HTTP client does not support GET for ListModels discovery.")
+
+    clean_key = (api_key or "").strip()
+    collected: list[Any] = []
+    seen_tokens: set[str] = set()
+    page_token: str | None = None
+
+    for _ in range(MAX_LIST_MODELS_PAGES):
+        url = (
+            f"{GEMINI_LIST_MODELS_URL}?{urlencode({'pageToken': page_token})}"
+            if page_token
+            else GEMINI_LIST_MODELS_URL
+        )
+        try:
+            resp = get_fn(url, headers={"x-goog-api-key": clean_key})
+        except (httpx.TimeoutException, httpx.HTTPError) as exc:
+            raise _GeminiDiscoveryError(
+                f"ListModels request failed: {_sanitize_ai_error_text(str(exc), clean_key)}"
+            ) from exc
+
+        if resp.status_code in (400, 404):
+            msg = _log_gemini_http_diagnostic(
+                operation="ListModels",
+                model="<list>",
+                status_code=resp.status_code,
+                url=url,
+                resp=resp,
+                api_key=clean_key,
+            )
+            raise _GeminiDiscoveryError(f"ListModels returned HTTP {resp.status_code}: {msg}")
+        if resp.status_code >= 400:
+            msg = _extract_google_error_message(resp, clean_key)
+            raise _GeminiDiscoveryError(f"ListModels returned HTTP {resp.status_code}: {msg}")
+
+        try:
+            payload = resp.json()
+        except Exception as exc:
+            raise _GeminiDiscoveryError("ListModels returned malformed JSON.") from exc
+
+        if not isinstance(payload, dict):
+            raise _GeminiDiscoveryError("ListModels returned invalid response structure.")
+        models_page = payload.get("models")
+        if not isinstance(models_page, list):
+            raise _GeminiDiscoveryError("ListModels response did not include a valid 'models' list.")
+
+        collected.extend(models_page)
+        raw_next = payload.get("nextPageToken")
+        next_token = str(raw_next).strip() if raw_next else ""
+        if not next_token or next_token in seen_tokens:
+            break
+        seen_tokens.add(next_token)
+        page_token = next_token
+
+    return _select_discovered_gemini_models(
+        collected,
+        excluded_models=excluded_models,
+        require_direct_pdf=require_direct_pdf,
+    )
 
 
 def _post_gemini_multimodal(
     client: Any,
     *,
-    model_candidates: list[str],
+    session_state: _GeminiSessionState,
     api_key: str,
     prompt_text: str,
     mime_type: str,
     payload_bytes: bytes,
 ) -> tuple[dict[str, Any], str]:
-    """Post multimodal request to Gemini Vision with controlled HTTP 404 model fallback."""
+    """Post multimodal Vision request and perform controlled ListModels discovery on HTTP 404."""
+    clean_api_key = (api_key or "").strip()
+    primary_model = _normalize_gemini_model_name(session_state.active_model)
     encoded = base64.b64encode(payload_bytes).decode("ascii")
     body = {
         "contents": [
@@ -1605,45 +1771,119 @@ def _post_gemini_multimodal(
             "responseMimeType": "application/json",
         },
     }
-    candidates = model_candidates or [DEFAULT_GEMINI_VISION_MODEL]
-    tried: list[str] = []
-    for idx, candidate in enumerate(candidates):
-        tried.append(candidate)
-        endpoint = _build_gemini_endpoint(candidate)
-        resp = client.post(
-            endpoint,
-            headers={"x-goog-api-key": api_key, "Content-Type": "application/json"},
-            json=body,
-        )
+    headers = {"x-goog-api-key": clean_api_key, "Content-Type": "application/json"}
+
+    def _handle_non_404(resp: Any, model_name: str, url: str) -> tuple[bool, str | None]:
         if resp.status_code == 429:
             raise ValueError("Gemini rate limit exceeded (429).")
-        if resp.status_code == 404:
-            snippet = _extract_safe_error_snippet(resp, api_key)
-            logger.warning(
-                "Gemini Vision request failed: model=%s status=%d body=%s",
-                candidate,
-                resp.status_code,
-                snippet,
-            )
-            if idx + 1 < len(candidates):
-                continue
-            raise ValueError(f"Gemini API HTTP 404 (models tried: {', '.join(tried)}).")
         if resp.status_code == 400:
-            snippet = _extract_safe_error_snippet(resp, api_key)
-            logger.warning(
-                "Gemini Vision request failed: model=%s status=%d body=%s",
-                candidate,
-                resp.status_code,
-                snippet,
+            msg = _log_gemini_http_diagnostic(
+                operation="generateContent",
+                model=model_name,
+                status_code=400,
+                url=url,
+                resp=resp,
+                api_key=clean_api_key,
             )
-            if _is_not_found_400_payload(resp) and idx + 1 < len(candidates):
-                continue
-            raise ValueError("Gemini API HTTP 400.")
+            return False, msg
         if resp.status_code >= 400:
             raise ValueError(f"Gemini API HTTP {resp.status_code}.")
-        return _extract_gemini_json_payload(resp.json()), candidate
+        return True, None
 
-    raise ValueError(f"Gemini API HTTP 404 (models tried: {', '.join(tried)}).")
+    primary_url = build_gemini_url(primary_model)
+    resp = client.post(primary_url, headers=headers, json=body)
+    if resp.status_code != 404:
+        ok, err_msg = _handle_non_404(resp, primary_model, primary_url)
+        if ok:
+            return _extract_gemini_json_payload(resp.json()), primary_model
+        raise ValueError(
+            f"Vision request was rejected for Gemini model '{primary_model}' (HTTP 400: {err_msg})."
+        )
+
+    primary_404_msg = _log_gemini_http_diagnostic(
+        operation="generateContent",
+        model=primary_model,
+        status_code=404,
+        url=primary_url,
+        resp=resp,
+        api_key=clean_api_key,
+    )
+
+    if session_state.discovery_attempted:
+        raise ValueError(
+            f"Gemini model '{primary_model}' is invalid or unavailable (HTTP 404: {primary_404_msg})."
+        )
+
+    session_state.discovery_attempted = True
+    try:
+        discovered = _discover_gemini_models(
+            client,
+            api_key=clean_api_key,
+            excluded_models={primary_model},
+            require_direct_pdf=(mime_type == "application/pdf"),
+        )
+    except _GeminiDiscoveryError as exc:
+        raise ValueError(
+            f"Gemini model '{primary_model}' is invalid or unavailable (HTTP 404: {primary_404_msg}); "
+            f"model discovery request failed: {exc}"
+        ) from exc
+
+    if not discovered:
+        raise ValueError(
+            f"Gemini model '{primary_model}' is invalid or unavailable (HTTP 404: {primary_404_msg}); "
+            "no compatible generateContent Gemini model was returned by ListModels."
+        )
+
+    tried_models: set[str] = {primary_model}
+    discovered_404_models: list[str] = []
+    last_404_msg = primary_404_msg
+    last_rejected: tuple[str, str] | None = None
+
+    for candidate in discovered:
+        if candidate in tried_models:
+            continue
+        tried_models.add(candidate)
+        cand_url = build_gemini_url(candidate)
+        cand_resp = client.post(cand_url, headers=headers, json=body)
+
+        if cand_resp.status_code == 404:
+            last_404_msg = _log_gemini_http_diagnostic(
+                operation="generateContent",
+                model=candidate,
+                status_code=404,
+                url=cand_url,
+                resp=cand_resp,
+                api_key=clean_api_key,
+            )
+            discovered_404_models.append(candidate)
+            continue
+
+        ok, cand_err_msg = _handle_non_404(cand_resp, candidate, cand_url)
+        if ok:
+            session_state.active_model = candidate
+            return _extract_gemini_json_payload(cand_resp.json()), candidate
+
+        last_rejected = (candidate, cand_err_msg or "Invalid Vision request")
+        low_msg = last_rejected[1].lower()
+        modality_rejected = any(
+            tok in low_msg for tok in ("image", "modality", "mime", "vision", "not support", "unsupported")
+        )
+        if not modality_rejected:
+            raise ValueError(
+                f"Vision request was rejected by discovered Gemini model '{candidate}' "
+                f"(HTTP 400: {last_rejected[1]})."
+            )
+
+    if last_rejected is not None:
+        raise ValueError(
+            f"Vision request was rejected by discovered Gemini model '{last_rejected[0]}' "
+            f"(HTTP 400: {last_rejected[1]})."
+        )
+
+    raise ValueError(
+        f"Gemini model '{primary_model}' is invalid or unavailable (HTTP 404), and discovered "
+        f"model(s) {', '.join(discovered_404_models) or 'none'} also returned HTTP 404 ({last_404_msg})."
+    )
 
 
 def _verify_single_image_page(
@@ -1657,7 +1897,7 @@ def _verify_single_image_page(
     measure_summary: str,
     flagged_context: str = "",
     original_musicxml: str | None = None,
-    model_candidates: list[str],
+    session_state: _GeminiSessionState,
     api_key: str,
     page_confidences: list[float],
     ai_findings: list[OmrFinding],
@@ -1674,13 +1914,13 @@ def _verify_single_image_page(
     try:
         parsed, resolved_model = _post_gemini_multimodal(
             client,
-            model_candidates=model_candidates,
+            session_state=session_state,
             api_key=api_key,
             prompt_text=prompt_text,
             mime_type="image/png",
             payload_bytes=img_path.read_bytes(),
         )
-        _promote_model_candidate(model_candidates, resolved_model)
+        session_state.active_model = resolved_model
         raw_conf = parsed.get("page_confidence")
         if not isinstance(raw_conf, (int, float)) or not math.isfinite(float(raw_conf)):
             page_errors.append(f"Page {page_num}: missing numeric page_confidence.")
@@ -1707,7 +1947,7 @@ def _verify_via_direct_pdf_fallback(
     source_files: list[tuple[Path, str]],
     musicxml: str,
     structural_report: OmrVerificationReport,
-    model_candidates: list[str],
+    session_state: _GeminiSessionState,
     api_key: str,
     timeout_sec: float,
     client_cls: Any,
@@ -1717,8 +1957,7 @@ def _verify_via_direct_pdf_fallback(
     """Fallback when PyMuPDF is missing: send validated PDF bytes with application/pdf to Gemini."""
     from app.notation.omr import OMRError, validate_pdf_bytes
 
-    primary_model = model_candidates[0] if model_candidates else DEFAULT_GEMINI_VISION_MODEL
-    resolved_model_holder = [primary_model]
+    primary_model = session_state.active_model
 
     def _fail(msg: str) -> OmrVerificationReport:
         return structural_report.model_copy(
@@ -1726,7 +1965,7 @@ def _verify_via_direct_pdf_fallback(
                 "score_status": "ai_failed",
                 "ai_verified": False,
                 "ai_confidence": None,
-                "model_used": resolved_model_holder[0],
+                "model_used": session_state.active_model,
                 "ai_error": _sanitize_ai_error_text(msg, api_key),
             }
         )
@@ -1736,7 +1975,6 @@ def _verify_via_direct_pdf_fallback(
             "PyMuPDF (pymupdf) is required for PDF page rendering, and the configured "
             f"model '{primary_model}' does not support direct PDF verification fallback."
         )
-    active_candidates = [m for m in model_candidates if _model_supports_direct_pdf(m)] or [primary_model]
 
     prepared_items: list[tuple[str, Path, int, int, bytes]] = []
     total_pages = 0
@@ -1772,7 +2010,7 @@ def _verify_via_direct_pdf_fallback(
                 "score_status": "ai_failed",
                 "ai_verified": False,
                 "ai_confidence": None,
-                "model_used": resolved_model_holder[0],
+                "model_used": session_state.active_model,
                 "ai_error": "No readable sheet music pages could be extracted from the source file.",
             }
         )
@@ -1798,7 +2036,7 @@ def _verify_via_direct_pdf_fallback(
                         flagged_ctx = _build_flagged_measure_context(
                             musicxml, structural_report.flagged_measures, m_start, m_end
                         )
-                        used_m = _verify_single_image_page(
+                        _verify_single_image_page(
                             client,
                             img_path=out_img,
                             page_num=p_start,
@@ -1808,14 +2046,12 @@ def _verify_via_direct_pdf_fallback(
                             measure_summary=measure_summary,
                             flagged_context=flagged_ctx,
                             original_musicxml=musicxml,
-                            model_candidates=active_candidates,
+                            session_state=session_state,
                             api_key=api_key,
                             page_confidences=page_confidences,
                             ai_findings=ai_findings,
                             page_errors=page_errors,
                         )
-                        if used_m:
-                            resolved_model_holder[0] = used_m
                         continue
 
                     # Direct multi-page PDF chunk
@@ -1874,14 +2110,13 @@ def _verify_via_direct_pdf_fallback(
                     try:
                         parsed, used_m = _post_gemini_multimodal(
                             client,
-                            model_candidates=active_candidates,
+                            session_state=session_state,
                             api_key=api_key,
                             prompt_text=prompt_text,
                             mime_type="application/pdf",
                             payload_bytes=raw_bytes,
                         )
-                        _promote_model_candidate(active_candidates, used_m)
-                        resolved_model_holder[0] = used_m
+                        session_state.active_model = used_m
                         conf_by_page: dict[int, float] = {}
                         raw_pc_list = parsed.get("page_confidences")
                         if isinstance(raw_pc_list, list):
@@ -1955,7 +2190,7 @@ def _verify_via_direct_pdf_fallback(
         structural_report=structural_report,
         page_confidences=page_confidences,
         ai_findings=ai_findings,
-        model_name=resolved_model_holder[0],
+        model_name=session_state.active_model,
         applied_finding_ids=applied_finding_ids,
         can_revert=can_revert,
     )
@@ -2043,8 +2278,7 @@ def verify_omr_with_gemini_vision(
             }
         )
 
-    model_candidates = _build_gemini_model_candidates(cfg.GEMINI_VISION_MODEL)
-    resolved_model = model_candidates[0]
+    session_state = _GeminiSessionState(active_model=_normalize_gemini_model_name(cfg.GEMINI_VISION_MODEL))
     timeout_sec = float(cfg.GEMINI_API_TIMEOUT_SECONDS or 45.0)
     client_cls = http_client_factory or httpx.Client
 
@@ -2062,7 +2296,7 @@ def verify_omr_with_gemini_vision(
                     source_files=source_files,
                     musicxml=musicxml,
                     structural_report=structural_report,
-                    model_candidates=model_candidates,
+                    session_state=session_state,
                     api_key=api_key,
                     timeout_sec=timeout_sec,
                     client_cls=client_cls,
@@ -2074,7 +2308,7 @@ def verify_omr_with_gemini_vision(
                     "score_status": "ai_failed",
                     "ai_verified": False,
                     "ai_confidence": None,
-                    "model_used": resolved_model,
+                    "model_used": session_state.active_model,
                     "ai_error": _sanitize_ai_error_text(
                         f"Failed preparing sheet music page images for AI verification: {exc}",
                         api_key,
@@ -2087,7 +2321,7 @@ def verify_omr_with_gemini_vision(
                     "score_status": "ai_failed",
                     "ai_verified": False,
                     "ai_confidence": None,
-                    "model_used": resolved_model,
+                    "model_used": session_state.active_model,
                     "ai_error": _sanitize_ai_error_text(
                         f"Failed preparing sheet music page images for AI verification: {exc}",
                         api_key,
@@ -2102,7 +2336,7 @@ def verify_omr_with_gemini_vision(
                     "score_status": "ai_failed",
                     "ai_verified": False,
                     "ai_confidence": None,
-                    "model_used": resolved_model,
+                    "model_used": session_state.active_model,
                     "ai_error": "No readable sheet music pages could be extracted from the source file.",
                 }
             )
@@ -2119,7 +2353,7 @@ def verify_omr_with_gemini_vision(
                     flagged_ctx = _build_flagged_measure_context(
                         musicxml, structural_report.flagged_measures, m_start, m_end
                     )
-                    used_m = _verify_single_image_page(
+                    _verify_single_image_page(
                         client,
                         img_path=img_path,
                         page_num=page_num,
@@ -2129,21 +2363,19 @@ def verify_omr_with_gemini_vision(
                         measure_summary=measure_summary,
                         flagged_context=flagged_ctx,
                         original_musicxml=musicxml,
-                        model_candidates=model_candidates,
+                        session_state=session_state,
                         api_key=api_key,
                         page_confidences=page_confidences,
                         ai_findings=ai_findings,
                         page_errors=page_errors,
                     )
-                    if used_m:
-                        resolved_model = used_m
         except Exception as exc:
             return structural_report.model_copy(
                 update={
                     "score_status": "ai_failed",
                     "ai_verified": False,
                     "ai_confidence": None,
-                    "model_used": resolved_model,
+                    "model_used": session_state.active_model,
                     "ai_error": _sanitize_ai_error_text(
                         f"Gemini Vision request failed: {exc}",
                         api_key,
@@ -2157,7 +2389,7 @@ def verify_omr_with_gemini_vision(
                 "score_status": "ai_failed",
                 "ai_verified": False,
                 "ai_confidence": None,
-                "model_used": resolved_model,
+                "model_used": session_state.active_model,
                 "ai_error": "; ".join(page_errors) if page_errors else "AI Vision verification did not complete all pages.",
             }
         )
@@ -2166,7 +2398,7 @@ def verify_omr_with_gemini_vision(
         structural_report=structural_report,
         page_confidences=page_confidences,
         ai_findings=ai_findings,
-        model_name=resolved_model,
+        model_name=session_state.active_model,
         applied_finding_ids=applied_finding_ids,
         can_revert=can_revert,
     )

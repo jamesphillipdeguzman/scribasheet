@@ -932,39 +932,61 @@ def test_requirements_and_dockerfile_include_pymupdf():
     assert "requirements.txt" in dockerfile
 
 
-def test_gemini_default_model_url_normalization_and_controlled_404_fallback(tmp_path: Path, caplog):
+def test_gemini_url_builder_api_key_stripping_and_selection_order():
+    from app.core.config import DEFAULT_GEMINI_VISION_MODEL
+    from app.notation.omr_verification import _select_discovered_gemini_models, build_gemini_url
+
+    assert DEFAULT_GEMINI_VISION_MODEL == "gemini-2.5-flash"
+    assert Settings(GEMINI_API_KEY="k").GEMINI_VISION_MODEL == "gemini-2.5-flash"
+
+    expected = "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent"
+    assert build_gemini_url("gemini-2.5-flash") == expected
+    assert build_gemini_url("  gemini-2.5-flash \n ") == expected
+    assert build_gemini_url("models/gemini-2.5-flash") == expected
+    assert build_gemini_url("/models/models/gemini-2.5-flash/") == expected
+    assert build_gemini_url("models/gemini-2.5-flash:generateContent") == expected
+    assert "/models/models/" not in build_gemini_url("models/gemini-2.5-flash")
+    assert build_gemini_url("gemini-2.5-flash:generateContent").count(":generateContent") == 1
+
+    # Preferred order: gemini-2.5-flash -> gemini-2.5-pro -> gemini-2.0-flash, skipping duplicates & non-generateContent
+    ranked = _select_discovered_gemini_models(
+        [
+            {"name": "models/embedding-001", "supportedGenerationMethods": ["embedContent"]},
+            {"name": "models/gemini-legacy-text", "supportedGenerationMethods": ["generateText"]},
+            {"name": "gemini-2.0-flash", "supportedGenerationMethods": ["generateContent"]},
+            {"name": "models/gemini-2.5-pro", "supportedGenerationMethods": ["generateContent"]},
+            {"name": "models/gemini-2.5-flash", "supportedGenerationMethods": ["generateContent"]},
+            {"name": "gemini-2.5-flash", "supportedGenerationMethods": ["generateContent"]},  # duplicate
+            {"name": "models/gemini-1.5-pro", "supportedGenerationMethods": ["generateContent"]},
+        ],
+        excluded_models={"gemini-1.5-pro"},
+    )
+    assert ranked == ["gemini-2.5-flash", "gemini-2.5-pro", "gemini-2.0-flash"]
+
+    # When preferred trio is absent, select newest gemini-*-flash then gemini-*-pro
+    newer_ranked = _select_discovered_gemini_models(
+        [
+            {"name": "models/gemini-3.0-pro", "supportedGenerationMethods": ["generateContent"]},
+            {"name": "models/gemini-2.5-flash-lite", "supportedGenerationMethods": ["generateContent"]},
+            {"name": "models/gemini-3.0-flash", "supportedGenerationMethods": ["generateContent"]},
+            {"name": "models/gemini-1.5-flash", "supportedGenerationMethods": ["generateContent"]},
+            {"name": "models/gemini-audio-only", "supportedGenerationMethods": ["generateContent"], "inputModalities": ["AUDIO"]},
+        ],
+        excluded_models=set(),
+    )
+    assert newer_ranked == [
+        "gemini-3.0-flash",
+        "gemini-2.5-flash-lite",
+        "gemini-1.5-flash",
+        "gemini-3.0-pro",
+    ]
+
+
+def test_gemini_dynamic_list_models_discovery_recovery_and_diagnostics(tmp_path: Path, caplog):
+    import base64
     import logging
 
     import httpx
-
-    from app.core.config import DEFAULT_GEMINI_VISION_MODEL
-    from app.notation.omr_verification import (
-        _build_gemini_endpoint,
-        _build_gemini_model_candidates,
-    )
-
-    # 1. Single default model source of truth & clean v1beta URL construction
-    assert DEFAULT_GEMINI_VISION_MODEL == "gemini-2.5-flash"
-    assert Settings(GEMINI_API_KEY="k").GEMINI_VISION_MODEL == "gemini-2.5-flash"
-    assert (
-        _build_gemini_endpoint("models/gemini-2.5-flash")
-        == "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent"
-    )
-
-    # Candidate ordering & deduplication
-    assert _build_gemini_model_candidates("gemini-custom-old") == [
-        "gemini-custom-old",
-        "gemini-2.5-flash",
-        "gemini-2.5-pro",
-    ]
-    assert _build_gemini_model_candidates("models/gemini-2.5-flash") == [
-        "gemini-2.5-flash",
-        "gemini-2.5-pro",
-    ]
-    assert _build_gemini_model_candidates("gemini-2.5-pro") == [
-        "gemini-2.5-pro",
-        "gemini-2.5-flash",
-    ]
 
     img1 = tmp_path / "p1.png"
     img2 = tmp_path / "p2.png"
@@ -981,20 +1003,25 @@ def test_gemini_default_model_url_normalization_and_controlled_404_fallback(tmp_
     )
 
     secret_key = "SUPER-SECRET-KEY-999"
+    padded_key = f"  {secret_key}\n "
+    p1_b64 = base64.b64encode(img1.read_bytes()).decode("ascii")
 
-    class _FallbackResponse:
-        def __init__(self, status_code: int, text: str = "", payload: dict | None = None):
+    class _MockResp:
+        def __init__(self, status_code: int, *, payload: dict | None = None, text: str = ""):
             self.status_code = status_code
+            self._payload = payload
             self.text = text
-            self._payload = payload or {}
 
         def json(self):
-            return self._payload
+            if isinstance(self._payload, Exception):
+                raise self._payload
+            return self._payload if self._payload is not None else {}
 
-    # 2. Configured old model -> 404, gemini-2.5-flash -> 404, gemini-2.5-pro -> 200; page 2 uses latched pro model directly
-    called_urls: list[str] = []
+    # 1. Primary 404 triggers paginated ListModels GET -> recovers with gemini-2.5-flash, latches for page 2, preserves payload
+    post_calls: list[tuple[str, dict, dict]] = []
+    get_calls: list[tuple[str, dict]] = []
 
-    class _FallbackChainClient:
+    class _DiscoveryRecoveryClient:
         def __init__(self, **_kwargs):
             pass
 
@@ -1004,15 +1031,50 @@ def test_gemini_default_model_url_normalization_and_controlled_404_fallback(tmp_
         def __exit__(self, *_args):
             return False
 
-        def post(self, url: str, **_kwargs):
-            called_urls.append(url)
-            if "/models/gemini-1.5-flash:generateContent" in url:
-                return _FallbackResponse(404, text=f"models/gemini-1.5-flash NOT_FOUND key={secret_key} " + ("x" * 400))
-            if "/models/gemini-2.5-flash:generateContent" in url:
-                return _FallbackResponse(404, text="gemini-2.5-flash not enabled for test")
-            return _FallbackResponse(
+        def get(self, url: str, headers=None):
+            get_calls.append((url, dict(headers or {})))
+            if "pageToken=page2" in url:
+                return _MockResp(
+                    200,
+                    payload={
+                        "models": [
+                            {"name": "models/gemini-2.5-flash", "supportedGenerationMethods": ["generateContent"]},
+                            {"name": "gemini-2.5-flash", "supportedGenerationMethods": ["generateContent"]},
+                        ]
+                    },
+                )
+            return _MockResp(
                 200,
-                payload={"candidates": [{"content": {"parts": [{"text": json.dumps({"page_confidence": 91, "findings": []})}]}}]},
+                payload={
+                    "models": [
+                        {"name": "models/embedding-001", "supportedGenerationMethods": ["embedContent"]},
+                        {"name": "gemini-2.0-flash", "supportedGenerationMethods": ["generateContent"]},
+                    ],
+                    "nextPageToken": "page2",
+                },
+            )
+
+        def post(self, url: str, headers=None, json=None):
+            post_calls.append((url, dict(headers or {}), dict(json or {})))
+            if url.endswith("/models/gemini-old-custom:generateContent"):
+                return _MockResp(
+                    404,
+                    payload={
+                        "error": {
+                            "code": 404,
+                            "status": "NOT_FOUND",
+                            "message": f"models/gemini-old-custom is not found for API version v1beta; key={secret_key} " + ("z" * 350),
+                        }
+                    },
+                )
+            assert url == "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent"
+            return _MockResp(
+                200,
+                payload={
+                    "candidates": [
+                        {"content": {"parts": [{"text": '{"page_confidence": 93, "findings": []}'}]}}
+                    ]
+                },
             )
 
     caplog.clear()
@@ -1020,29 +1082,162 @@ def test_gemini_default_model_url_normalization_and_controlled_404_fallback(tmp_
         report = verify_omr_with_gemini_vision(
             xml,
             source_files=[(img1, "image/png"), (img2, "image/png")],
-            settings=Settings(GEMINI_API_KEY=secret_key, GEMINI_VISION_MODEL="gemini-1.5-flash"),
-            http_client_factory=_FallbackChainClient,
+            settings=Settings(GEMINI_API_KEY=padded_key, GEMINI_VISION_MODEL="  models/gemini-old-custom  "),
+            http_client_factory=_DiscoveryRecoveryClient,
         )
 
     assert report.ai_verified is True
-    assert report.model_used == "gemini-2.5-pro"
-    assert called_urls == [
-        "https://generativelanguage.googleapis.com/v1beta/models/gemini-1.5-flash:generateContent",
+    assert report.model_used == "gemini-2.5-flash"
+    assert len(get_calls) == 2
+    assert get_calls[0][0] == "https://generativelanguage.googleapis.com/v1beta/models"
+    assert get_calls[0][1]["x-goog-api-key"] == secret_key
+    assert [u for u, _, _ in post_calls] == [
+        "https://generativelanguage.googleapis.com/v1beta/models/gemini-old-custom:generateContent",
         "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent",
-        "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:generateContent",
-        # Page 2 immediately reuses latched gemini-2.5-pro without re-hitting 404s
-        "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:generateContent",
+        "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent",
     ]
-    # Logs contain model name, status 404, truncated snippet, and NO API key
-    warn_text = "\n".join(rec.getMessage() for rec in caplog.records)
-    assert "gemini-1.5-flash" in warn_text
-    assert "404" in warn_text
-    assert secret_key not in warn_text
-    assert "..." in warn_text
+    # Stripped API key sent & exact original image, prompt, and generationConfig preserved on retry
+    assert all(h["x-goog-api-key"] == secret_key for _, h, _ in post_calls)
+    primary_body = post_calls[0][2]
+    retry_body = post_calls[1][2]
+    assert retry_body["contents"][0]["parts"][0]["text"] == primary_body["contents"][0]["parts"][0]["text"]
+    assert retry_body["contents"][0]["parts"][1]["inlineData"] == primary_body["contents"][0]["parts"][1]["inlineData"]
+    assert retry_body["generationConfig"] == primary_body["generationConfig"]
 
-    # 3. Non-404 errors (401, 403, 400, timeout) MUST NOT trigger model fallback
-    def _make_no_fallback_client(spec: int | str, urls_out: list[str]):
-        class _NoFallbackClient:
+    warn_logs = "\n".join(rec.getMessage() for rec in caplog.records)
+    assert "generateContent" in warn_logs
+    assert "gemini-old-custom" in warn_logs
+    assert "404" in warn_logs
+    assert "/v1beta/models/gemini-old-custom:generateContent" in warn_logs
+    assert "..." in warn_logs
+    assert secret_key not in warn_logs
+    assert p1_b64 not in warn_logs
+
+    # 2. Discovered model returning 404 MUST NOT trigger recursive ListModels discovery
+    guard_gets: list[str] = []
+    guard_posts: list[str] = []
+
+    class _RecursiveGuardClient:
+        def __init__(self, **_kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def get(self, url: str, headers=None):
+            guard_gets.append(url)
+            return _MockResp(
+                200,
+                payload={
+                    "models": [
+                        {"name": "models/gemini-2.5-flash", "supportedGenerationMethods": ["generateContent"]},
+                    ]
+                },
+            )
+
+        def post(self, url: str, headers=None, json=None):
+            guard_posts.append(url)
+            return _MockResp(404, payload={"error": {"message": "Not found"}})
+
+    guard_report = verify_omr_with_gemini_vision(
+        xml,
+        source_files=[(img1, "image/png")],
+        settings=Settings(GEMINI_API_KEY=secret_key, GEMINI_VISION_MODEL="gemini-bad-primary"),
+        http_client_factory=_RecursiveGuardClient,
+    )
+    assert guard_report.score_status == "ai_failed"
+    assert len(guard_gets) == 1
+    assert len(guard_posts) == 2
+    assert "unavailable" in (guard_report.ai_error or "").lower()
+    assert "gemini-2.5-flash" in (guard_report.ai_error or "")
+
+    # 3. Empty/no compatible models returns clear error
+    class _EmptyDiscoveryClient:
+        def __init__(self, **_kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def get(self, *_args, **_kwargs):
+            return _MockResp(200, payload={"models": [{"name": "models/embedding-001", "supportedGenerationMethods": ["embedContent"]}]})
+
+        def post(self, *_args, **_kwargs):
+            return _MockResp(404, payload={"error": {"message": "Not found"}})
+
+    no_compat_report = verify_omr_with_gemini_vision(
+        xml,
+        source_files=[(img1, "image/png")],
+        settings=Settings(GEMINI_API_KEY=secret_key, GEMINI_VISION_MODEL="gemini-missing"),
+        http_client_factory=_EmptyDiscoveryClient,
+    )
+    assert no_compat_report.score_status == "ai_failed"
+    assert "no compatible generateContent" in (no_compat_report.ai_error or "")
+
+    # 4. ListModels discovery failure preserves primary 404 error without infinite retry
+    class _BrokenDiscoveryClient:
+        def __init__(self, **_kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def get(self, *_args, **_kwargs):
+            return _MockResp(200, payload=ValueError("bad json"))
+
+        def post(self, *_args, **_kwargs):
+            return _MockResp(404, payload={"error": {"message": "Primary model missing"}})
+
+    disc_fail_report = verify_omr_with_gemini_vision(
+        xml,
+        source_files=[(img1, "image/png")],
+        settings=Settings(GEMINI_API_KEY=secret_key, GEMINI_VISION_MODEL="gemini-missing"),
+        http_client_factory=_BrokenDiscoveryClient,
+    )
+    assert disc_fail_report.score_status == "ai_failed"
+    assert "Primary model missing" in (disc_fail_report.ai_error or "")
+    assert "model discovery request failed" in (disc_fail_report.ai_error or "")
+
+    # 5. Discovered model rejecting Vision request (HTTP 400) reports clear rejection error
+    class _RejectedDiscoveredClient:
+        def __init__(self, **_kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def get(self, *_args, **_kwargs):
+            return _MockResp(200, payload={"models": [{"name": "models/gemini-2.5-flash", "supportedGenerationMethods": ["generateContent"]}]})
+
+        def post(self, url: str, **_kwargs):
+            if "gemini-missing" in url:
+                return _MockResp(404, payload={"error": {"message": "Not found"}})
+            return _MockResp(400, payload={"error": {"message": "Image input modality is not enabled for this model."}})
+
+    rej_report = verify_omr_with_gemini_vision(
+        xml,
+        source_files=[(img1, "image/png")],
+        settings=Settings(GEMINI_API_KEY=secret_key, GEMINI_VISION_MODEL="gemini-missing"),
+        http_client_factory=_RejectedDiscoveredClient,
+    )
+    assert rej_report.score_status == "ai_failed"
+    assert "rejected by discovered Gemini model 'gemini-2.5-flash'" in (rej_report.ai_error or "")
+
+    # 6. Non-404 errors (401, 403, 429, 400, timeout) NEVER trigger ListModels discovery
+    def _make_no_discovery_client(spec: int | str, get_tracker: list[str], post_tracker: list[str]):
+        class _NoDiscoveryClient:
             def __init__(self, **_kwargs):
                 pass
 
@@ -1052,31 +1247,40 @@ def test_gemini_default_model_url_normalization_and_controlled_404_fallback(tmp_
             def __exit__(self, *_args):
                 return False
 
+            def get(self, url: str, **_kwargs):
+                get_tracker.append(url)
+                return _MockResp(200, payload={"models": []})
+
             def post(self, url: str, **_kwargs):
-                urls_out.append(url)
+                post_tracker.append(url)
                 if spec == "timeout":
                     raise httpx.ReadTimeout("timed out")
-                return _FallbackResponse(int(spec), text=f"bad status {spec} key={secret_key}")
+                return _MockResp(
+                    int(spec),
+                    payload={"error": {"message": f"Google error {spec} with key={secret_key}"}},
+                )
 
-        return _NoFallbackClient
+        return _NoDiscoveryClient
 
-    for err_spec in (401, 403, 400, "timeout"):
-        attempt_urls: list[str] = []
+    for err_spec in (401, 403, 429, 400, "timeout"):
+        gets: list[str] = []
+        posts: list[str] = []
         caplog.clear()
         with caplog.at_level(logging.WARNING, logger="app.notation.omr_verification"):
             err_report = verify_omr_with_gemini_vision(
                 xml,
                 source_files=[(img1, "image/png")],
-                settings=Settings(GEMINI_API_KEY=secret_key, GEMINI_VISION_MODEL="gemini-custom-model"),
-                http_client_factory=_make_no_fallback_client(err_spec, attempt_urls),
+                settings=Settings(GEMINI_API_KEY=secret_key, GEMINI_VISION_MODEL="gemini-2.5-flash"),
+                http_client_factory=_make_no_discovery_client(err_spec, gets, posts),
             )
 
         assert err_report.score_status == "ai_failed"
-        assert err_report.ai_verified is False
-        assert len(attempt_urls) == 1
-        assert "gemini-custom-model" in attempt_urls[0]
+        assert gets == []
+        assert len(posts) == 1
         if err_spec == 400:
             err_logs = "\n".join(rec.getMessage() for rec in caplog.records)
+            assert "generateContent" in err_logs
             assert "400" in err_logs
-            assert "gemini-custom-model" in err_logs
+            assert "/v1beta/models/gemini-2.5-flash:generateContent" in err_logs
+            assert "Google error 400" in err_logs
             assert secret_key not in err_logs

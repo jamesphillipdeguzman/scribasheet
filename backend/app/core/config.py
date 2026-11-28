@@ -7,7 +7,12 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 _BACKEND_DIR = Path(__file__).resolve().parents[2]
 DEFAULT_GEMINI_VISION_MODEL: str = "gemini-2.5-flash"
-GEMINI_VISION_FALLBACK_MODELS: tuple[str, ...] = ("gemini-2.5-flash", "gemini-2.5-pro")
+GEMINI_VISION_PREFERRED_MODELS: tuple[str, ...] = (
+    "gemini-2.5-flash",
+    "gemini-2.5-pro",
+    "gemini-2.0-flash",
+)
+GEMINI_VISION_FALLBACK_MODELS: tuple[str, ...] = GEMINI_VISION_PREFERRED_MODELS
 
 
 class Settings(BaseSettings):
