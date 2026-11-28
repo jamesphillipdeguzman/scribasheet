@@ -37,6 +37,10 @@ SCORING_FORMULA_NOTE = (
     "until AI Vision verification succeeds. Verified OMR Match = round(0.40 * StructuralScore + "
     "0.60 * AiVisionConfidence), reduced by unresolved high/medium visual discrepancy penalties."
 )
+PDF_VERIFICATION_RENDER_DPI = 200
+MAX_VERIFICATION_IMAGE_SIDE = 2400
+MAX_DIRECT_PDF_BYTES = 14 * 1024 * 1024
+MAX_DIRECT_PDF_PAGES = 100
 
 
 class OmrProposedFix(BaseModel):
@@ -640,6 +644,47 @@ def _build_page_measure_summaries(musicxml: str, page_count: int) -> list[tuple[
     return summaries
 
 
+def _is_pdf_source(src_path: Path, mime_hint: str, raw: bytes | None = None) -> bool:
+    if "pdf" in (mime_hint or "").lower() or src_path.suffix.lower() == ".pdf":
+        return True
+    if raw is not None:
+        return raw.lstrip().startswith(b"%PDF-")
+    return False
+
+
+def _model_supports_direct_pdf(model_name: str) -> bool:
+    low = (model_name or "").strip().lower()
+    if not low.startswith("gemini-"):
+        return False
+    unsupported = ("embedding", "aqa", "imagen", "veo", "tts")
+    return not any(tok in low for tok in unsupported)
+
+
+def _sanitize_ai_error_text(text: str, api_key: str) -> str:
+    cleaned = str(text or "").strip()
+    if api_key:
+        cleaned = cleaned.replace(api_key, "[REDACTED]")
+    return cleaned
+
+
+def _normalize_image_file(src_path: Path, out_img: Path, *, max_side: int) -> Path:
+    with Image.open(src_path) as im:
+        rgb = im.convert("RGB")
+        try:
+            if max(rgb.size) > max_side:
+                scale = max_side / float(max(rgb.size))
+                resized = rgb.resize(
+                    (max(1, int(round(rgb.width * scale))), max(1, int(round(rgb.height * scale)))),
+                    Image.Resampling.LANCZOS,
+                )
+                rgb.close()
+                rgb = resized
+            rgb.save(out_img, format="PNG", optimize=True)
+        finally:
+            rgb.close()
+    return out_img
+
+
 def _prepare_source_page_images(
     source_files: list[tuple[Path, str]],
     work_dir: Path,
@@ -653,29 +698,17 @@ def _prepare_source_page_images(
         if not src_path.exists():
             continue
         raw = src_path.read_bytes()
-        is_pdf = (
-            "pdf" in (mime_hint or "").lower()
-            or src_path.suffix.lower() == ".pdf"
-            or raw.lstrip().startswith(b"%PDF-")
-        )
-        if is_pdf:
+        if _is_pdf_source(src_path, mime_hint, raw):
             pdf_dir = work_dir / f"pdf_pages_{page_cursor}"
-            rendered = render_pdf_pages_to_images(src_path, pdf_dir, dpi=150)
+            rendered = render_pdf_pages_to_images(src_path, pdf_dir, dpi=PDF_VERIFICATION_RENDER_DPI)
             for p_img in rendered:
-                ordered_pages.append((page_cursor, p_img))
+                out_img = work_dir / f"page_{page_cursor:03d}.png"
+                _normalize_image_file(p_img, out_img, max_side=MAX_VERIFICATION_IMAGE_SIDE)
+                ordered_pages.append((page_cursor, out_img))
                 page_cursor += 1
         else:
             out_img = work_dir / f"page_{page_cursor:03d}.png"
-            with Image.open(src_path) as im:
-                rgb = im.convert("RGB")
-                max_side = 1800
-                if max(rgb.size) > max_side:
-                    scale = max_side / float(max(rgb.size))
-                    rgb = rgb.resize(
-                        (max(1, int(round(rgb.width * scale))), max(1, int(round(rgb.height * scale)))),
-                        Image.Resampling.LANCZOS,
-                    )
-                rgb.save(out_img, format="PNG", optimize=True)
+            _normalize_image_file(src_path, out_img, max_side=1800)
             ordered_pages.append((page_cursor, out_img))
             page_cursor += 1
     return ordered_pages
@@ -698,6 +731,453 @@ def _extract_gemini_json_payload(response_data: dict[str, Any]) -> dict[str, Any
     return parsed
 
 
+def _parse_gemini_findings(
+    raw_findings: Any,
+    *,
+    default_page: int,
+    default_measure: int,
+    default_conf: float,
+    valid_pages: set[int] | None = None,
+) -> list[OmrFinding]:
+    if not isinstance(raw_findings, list):
+        return []
+    parsed_findings: list[OmrFinding] = []
+    for item in raw_findings[:80]:
+        if not isinstance(item, dict):
+            continue
+        raw_fix = item.get("proposed_fix")
+        validated_fix: OmrProposedFix | None = None
+        if isinstance(raw_fix, dict):
+            try:
+                validated_fix = OmrProposedFix.model_validate(raw_fix)
+            except ValidationError:
+                validated_fix = None
+        try:
+            page_num = default_page
+            raw_page = item.get("page")
+            if isinstance(raw_page, int) and (valid_pages is None or raw_page in valid_pages):
+                page_num = raw_page
+            f_conf = item.get("confidence")
+            finding = OmrFinding(
+                id=f"ai-p{page_num}-{uuid.uuid4().hex[:8]}",
+                source="ai_vision",
+                page=page_num,
+                measure=max(0, int(item.get("measure", default_measure))),
+                part_id=str(item["part_id"]) if item.get("part_id") is not None else None,
+                staff=int(item["staff"]) if item.get("staff") is not None else None,
+                voice=str(item["voice"]) if item.get("voice") is not None else None,
+                category=str(item.get("category") or "other")[:40],
+                severity=(
+                    str(item.get("severity"))
+                    if item.get("severity") in ("high", "medium", "low")
+                    else "medium"
+                ),
+                description=str(item.get("description") or "").strip()[:400],
+                confidence=(
+                    max(0.0, min(100.0, float(f_conf)))
+                    if isinstance(f_conf, (int, float))
+                    else default_conf
+                ),
+                proposed_fix=validated_fix,
+            )
+            if finding.description:
+                parsed_findings.append(finding)
+        except Exception:
+            continue
+    return parsed_findings
+
+
+def _build_page_verification_prompt(
+    *,
+    page_num: int,
+    total_pages: int,
+    m_start: int,
+    m_end: int,
+    measure_summary: str,
+) -> str:
+    return (
+        "You are an Optical Music Recognition (OMR) proofreader verifying extracted MusicXML "
+        f"against original sheet music page {page_num} of {total_pages} "
+        f"(extracted measures {m_start}-{m_end}).\n"
+        "Inspect ONLY visible discrepancies between the sheet image and extracted MusicXML summary: "
+        "missed/wrong accidentals, wrong pitches, missed ties/slurs, tuplets, rhythm durations, "
+        "chords, fingerings (1-5), and pedal markings.\n"
+        "CRITICAL RULES:\n"
+        "1. Do NOT invent notes or markings when the image is unclear or ambiguous.\n"
+        "2. Return strict JSON: "
+        '{"page_confidence": <0-100 number>, "findings": [{'
+        '"measure": <int>, "part_id": <str|null>, "staff": <int|null>, "voice": <str|null>, '
+        '"category": "accidental|pitch|duration|tie_slur|tuplet|chord|fingering|pedal|rest|other", '
+        '"severity": "high|medium|low", "description": <concise str>, '
+        '"confidence": <0-100 number>, '
+        '"proposed_fix": <null or {"action":"set_accidental|set_pitch|add_tie|add_fingering|add_pedal",'
+        '"part_id":<str|null>,"measure":<int>,"staff":<int|null>,"voice":<str|null>,'
+        '"note_index":<0-based #idx from summary>,"step":"C"|"D"|...,"alter":<-2..2>,'
+        '"octave":<0..9>,"fingering":"1".."5","pedal_type":"start"|"stop"}>}]}.\n'
+        f"Extracted MusicXML summary for Page {page_num}:\n{measure_summary}"
+    )
+
+
+def _post_gemini_multimodal(
+    client: Any,
+    *,
+    endpoint: str,
+    api_key: str,
+    prompt_text: str,
+    mime_type: str,
+    payload_bytes: bytes,
+) -> dict[str, Any]:
+    encoded = base64.b64encode(payload_bytes).decode("ascii")
+    body = {
+        "contents": [
+            {
+                "role": "user",
+                "parts": [
+                    {"text": prompt_text},
+                    {"inlineData": {"mimeType": mime_type, "data": encoded}},
+                ],
+            }
+        ],
+        "generationConfig": {
+            "temperature": 0.1,
+            "responseMimeType": "application/json",
+        },
+    }
+    resp = client.post(
+        endpoint,
+        headers={"x-goog-api-key": api_key, "Content-Type": "application/json"},
+        json=body,
+    )
+    if resp.status_code == 429:
+        raise ValueError("Gemini rate limit exceeded (429).")
+    if resp.status_code >= 400:
+        raise ValueError(f"Gemini API HTTP {resp.status_code}.")
+    return _extract_gemini_json_payload(resp.json())
+
+
+def _verify_single_image_page(
+    client: Any,
+    *,
+    img_path: Path,
+    page_num: int,
+    total_pages: int,
+    m_start: int,
+    m_end: int,
+    measure_summary: str,
+    endpoint: str,
+    api_key: str,
+    page_confidences: list[float],
+    ai_findings: list[OmrFinding],
+    page_errors: list[str],
+) -> None:
+    prompt_text = _build_page_verification_prompt(
+        page_num=page_num,
+        total_pages=total_pages,
+        m_start=m_start,
+        m_end=m_end,
+        measure_summary=measure_summary,
+    )
+    try:
+        parsed = _post_gemini_multimodal(
+            client,
+            endpoint=endpoint,
+            api_key=api_key,
+            prompt_text=prompt_text,
+            mime_type="image/png",
+            payload_bytes=img_path.read_bytes(),
+        )
+        raw_conf = parsed.get("page_confidence")
+        if not isinstance(raw_conf, (int, float)) or not math.isfinite(float(raw_conf)):
+            page_errors.append(f"Page {page_num}: missing numeric page_confidence.")
+            return
+        page_conf = max(0.0, min(100.0, float(raw_conf)))
+        page_confidences.append(page_conf)
+        ai_findings.extend(
+            _parse_gemini_findings(
+                parsed.get("findings"),
+                default_page=page_num,
+                default_measure=m_start,
+                default_conf=page_conf,
+            )
+        )
+    except (httpx.TimeoutException, httpx.HTTPError, ValueError, json.JSONDecodeError) as exc:
+        page_errors.append(f"Page {page_num}: {_sanitize_ai_error_text(str(exc), api_key)}")
+
+
+def _verify_via_direct_pdf_fallback(
+    *,
+    source_files: list[tuple[Path, str]],
+    musicxml: str,
+    structural_report: OmrVerificationReport,
+    model_name: str,
+    api_key: str,
+    endpoint: str,
+    timeout_sec: float,
+    client_cls: Any,
+    can_revert: bool,
+    applied_finding_ids: list[str] | None,
+) -> OmrVerificationReport:
+    """Fallback when PyMuPDF is missing: send validated PDF bytes with application/pdf to Gemini."""
+    from app.notation.omr import OMRError, validate_pdf_bytes
+
+    def _fail(msg: str) -> OmrVerificationReport:
+        return structural_report.model_copy(
+            update={
+                "score_status": "ai_failed",
+                "ai_verified": False,
+                "ai_confidence": None,
+                "model_used": model_name,
+                "ai_error": _sanitize_ai_error_text(msg, api_key),
+            }
+        )
+
+    if not _model_supports_direct_pdf(model_name):
+        return _fail(
+            "PyMuPDF (pymupdf) is required for PDF page rendering, and the configured "
+            f"model '{model_name}' does not support direct PDF verification fallback."
+        )
+
+    prepared_items: list[tuple[str, Path, int, int, bytes]] = []
+    total_pages = 0
+    for src_path, mime_hint in source_files:
+        if not src_path.exists():
+            continue
+        raw = src_path.read_bytes()
+        if _is_pdf_source(src_path, mime_hint, raw):
+            try:
+                pdf_pages = validate_pdf_bytes(raw)
+            except OMRError as exc:
+                return _fail(f"Failed preparing sheet music PDF for AI verification: {exc}")
+            if len(raw) > MAX_DIRECT_PDF_BYTES:
+                return _fail(
+                    "PyMuPDF (pymupdf) is required for large PDF scores exceeding direct-PDF upload size."
+                )
+            if pdf_pages > MAX_DIRECT_PDF_PAGES:
+                return _fail(
+                    f"PDF has {pdf_pages} pages, exceeding the direct-PDF fallback limit; install PyMuPDF (pymupdf)."
+                )
+            page_start = total_pages + 1
+            total_pages += pdf_pages
+            prepared_items.append(("pdf", src_path, page_start, total_pages, raw))
+        else:
+            page_start = total_pages + 1
+            total_pages += 1
+            prepared_items.append(("image", src_path, page_start, total_pages, raw))
+
+    if not prepared_items or total_pages <= 0:
+        return structural_report.model_copy(
+            update={
+                "source_available": False,
+                "score_status": "ai_failed",
+                "ai_verified": False,
+                "ai_confidence": None,
+                "model_used": model_name,
+                "ai_error": "No readable sheet music pages could be extracted from the source file.",
+            }
+        )
+
+    summaries = _build_page_measure_summaries(musicxml, total_pages)
+    summary_by_page = {p_num: (m_start, m_end, txt) for p_num, m_start, m_end, txt in summaries}
+
+    ai_findings: list[OmrFinding] = []
+    page_confidences: list[float] = []
+    page_errors: list[str] = []
+
+    with tempfile.TemporaryDirectory(prefix="scriba_omr_pdf_") as tmpdir:
+        tmp_path = Path(tmpdir)
+        try:
+            with client_cls(timeout=timeout_sec) as client:
+                for kind, src_path, p_start, p_end, raw_bytes in prepared_items:
+                    if kind == "image":
+                        out_img = tmp_path / f"page_{p_start:03d}.png"
+                        _normalize_image_file(src_path, out_img, max_side=1800)
+                        m_start, m_end, measure_summary = summary_by_page.get(
+                            p_start, summaries[-1][1:] if summaries else (1, 1, "")
+                        )
+                        _verify_single_image_page(
+                            client,
+                            img_path=out_img,
+                            page_num=p_start,
+                            total_pages=total_pages,
+                            m_start=m_start,
+                            m_end=m_end,
+                            measure_summary=measure_summary,
+                            endpoint=endpoint,
+                            api_key=api_key,
+                            page_confidences=page_confidences,
+                            ai_findings=ai_findings,
+                            page_errors=page_errors,
+                        )
+                        continue
+
+                    # Direct multi-page PDF chunk
+                    expected_pages = list(range(p_start, p_end + 1))
+                    expected_set = set(expected_pages)
+                    first_m = summary_by_page.get(p_start, (1, 1, ""))[0]
+                    last_m = summary_by_page.get(p_end, (1, 1, ""))[1]
+                    page_blocks = []
+                    for p_num in expected_pages:
+                        ms, me, txt = summary_by_page.get(
+                            p_num, summaries[-1][1:] if summaries else (1, 1, "")
+                        )
+                        page_blocks.append(
+                            f"--- Page {p_num} of {total_pages} (measures {ms}-{me}) ---\n{txt}"
+                        )
+
+                    prompt_text = (
+                        "You are an Optical Music Recognition (OMR) proofreader verifying extracted MusicXML "
+                        f"against ALL {len(expected_pages)} pages of the attached PDF score "
+                        f"(pages {p_start}-{p_end} of {total_pages}, extracted measures {first_m}-{last_m}).\n"
+                        "You MUST inspect EVERY page in order from page "
+                        f"{p_start} through {p_end} — do not stop after page 1.\n"
+                        "Inspect ONLY visible discrepancies between the PDF pages and extracted MusicXML summary: "
+                        "missed/wrong accidentals, wrong pitches, missed ties/slurs, tuplets, rhythm durations, "
+                        "chords, fingerings (1-5), and pedal markings.\n"
+                        "CRITICAL RULES:\n"
+                        "1. Do NOT invent notes or markings when a page is unclear or ambiguous.\n"
+                        "2. Return strict JSON confirming every verified page number and per-page confidence: "
+                        '{"pages_verified": [<int>, ...], '
+                        '"page_confidences": [{"page": <int>, "confidence": <0-100 number>}], '
+                        '"findings": [{"page": <int>, "measure": <int>, "part_id": <str|null>, '
+                        '"staff": <int|null>, "voice": <str|null>, '
+                        '"category": "accidental|pitch|duration|tie_slur|tuplet|chord|fingering|pedal|rest|other", '
+                        '"severity": "high|medium|low", "description": <concise str>, '
+                        '"confidence": <0-100 number>, '
+                        '"proposed_fix": <null or {"action":"set_accidental|set_pitch|add_tie|add_fingering|add_pedal",'
+                        '"part_id":<str|null>,"measure":<int>,"staff":<int|null>,"voice":<str|null>,'
+                        '"note_index":<0-based #idx from summary>,"step":"C"|"D"|...,"alter":<-2..2>,'
+                        '"octave":<0..9>,"fingering":"1".."5","pedal_type":"start"|"stop"}>}]}.\n'
+                        "Extracted MusicXML summaries by page:\n" + "\n\n".join(page_blocks)
+                    )
+                    try:
+                        parsed = _post_gemini_multimodal(
+                            client,
+                            endpoint=endpoint,
+                            api_key=api_key,
+                            prompt_text=prompt_text,
+                            mime_type="application/pdf",
+                            payload_bytes=raw_bytes,
+                        )
+                        conf_by_page: dict[int, float] = {}
+                        raw_pc_list = parsed.get("page_confidences")
+                        if isinstance(raw_pc_list, list):
+                            for entry in raw_pc_list:
+                                if not isinstance(entry, dict):
+                                    continue
+                                ep = entry.get("page")
+                                ec = entry.get("confidence")
+                                if (
+                                    isinstance(ep, int)
+                                    and ep in expected_set
+                                    and isinstance(ec, (int, float))
+                                    and math.isfinite(float(ec))
+                                ):
+                                    conf_by_page[ep] = max(0.0, min(100.0, float(ec)))
+
+                        reported_pages: set[int] = set(conf_by_page.keys())
+                        raw_verified = parsed.get("pages_verified")
+                        if isinstance(raw_verified, list):
+                            for pv in raw_verified:
+                                if isinstance(pv, int) and pv in expected_set:
+                                    reported_pages.add(pv)
+
+                        if len(expected_set) > 1 and not expected_set.issubset(reported_pages):
+                            missing_pages = sorted(expected_set - reported_pages)
+                            page_errors.append(
+                                f"Direct-PDF fallback did not confirm verification of all {len(expected_set)} pages (missing pages: {missing_pages})."
+                            )
+                            continue
+
+                        fallback_conf = parsed.get("page_confidence")
+                        if len(conf_by_page) < len(expected_set):
+                            if (
+                                isinstance(fallback_conf, (int, float))
+                                and math.isfinite(float(fallback_conf))
+                                and (len(expected_set) == 1 or expected_set.issubset(reported_pages))
+                            ):
+                                clamped = max(0.0, min(100.0, float(fallback_conf)))
+                                for ep in expected_pages:
+                                    conf_by_page.setdefault(ep, clamped)
+                            else:
+                                page_errors.append(
+                                    f"Direct-PDF fallback returned incomplete per-page confidences ({len(conf_by_page)} of {len(expected_set)} pages)."
+                                )
+                                continue
+
+                        for ep in expected_pages:
+                            page_confidences.append(conf_by_page[ep])
+                        avg_chunk_conf = sum(conf_by_page[ep] for ep in expected_pages) / float(len(expected_pages))
+                        ai_findings.extend(
+                            _parse_gemini_findings(
+                                parsed.get("findings"),
+                                default_page=p_start,
+                                default_measure=first_m,
+                                default_conf=avg_chunk_conf,
+                                valid_pages=expected_set,
+                            )
+                        )
+                    except (httpx.TimeoutException, httpx.HTTPError, ValueError, json.JSONDecodeError) as exc:
+                        page_errors.append(
+                            f"PDF pages {p_start}-{p_end}: {_sanitize_ai_error_text(str(exc), api_key)}"
+                        )
+        except Exception as exc:
+            return _fail(f"Gemini Vision direct-PDF request failed: {exc}")
+
+    if page_errors or len(page_confidences) < total_pages:
+        return _fail("; ".join(page_errors) if page_errors else "AI Vision verification did not complete all pages.")
+
+    return _finalize_verified_report(
+        structural_report=structural_report,
+        page_confidences=page_confidences,
+        ai_findings=ai_findings,
+        model_name=model_name,
+        applied_finding_ids=applied_finding_ids,
+        can_revert=can_revert,
+    )
+
+
+def _finalize_verified_report(
+    *,
+    structural_report: OmrVerificationReport,
+    page_confidences: list[float],
+    ai_findings: list[OmrFinding],
+    model_name: str,
+    applied_finding_ids: list[str] | None,
+    can_revert: bool,
+) -> OmrVerificationReport:
+    ai_conf = round(sum(page_confidences) / float(len(page_confidences)), 1)
+    combined_raw = 0.40 * structural_report.structural_score + 0.60 * ai_conf
+    high_count = sum(1 for f in ai_findings if f.severity == "high")
+    med_count = sum(1 for f in ai_findings if f.severity == "medium")
+    discrepancy_penalty = min(22.0, high_count * 4.0 + med_count * 1.5)
+    final_match = max(0, min(100, int(round(combined_raw - discrepancy_penalty))))
+
+    all_findings = [*structural_report.findings, *ai_findings]
+    all_flagged = sorted({*structural_report.flagged_measures, *(f.measure for f in ai_findings if f.measure > 0)})
+
+    return OmrVerificationReport(
+        omr_match_score=final_match,
+        score_status="verified",
+        structural_score=structural_report.structural_score,
+        rhythm_validity_score=structural_report.rhythm_validity_score,
+        structural_consistency_score=structural_report.structural_consistency_score,
+        ai_verified=True,
+        ai_confidence=ai_conf,
+        source_available=True,
+        source_message=None,
+        total_measures=structural_report.total_measures,
+        valid_rhythm_measures=structural_report.valid_rhythm_measures,
+        flagged_measures=all_flagged,
+        findings=all_findings,
+        content_hash=structural_report.content_hash,
+        verified_at=datetime.now(UTC).isoformat(),
+        model_used=model_name,
+        ai_error=None,
+        applied_finding_ids=list(applied_finding_ids or []),
+        can_revert=can_revert,
+    )
+
+
 def verify_omr_with_gemini_vision(
     musicxml: str,
     *,
@@ -708,6 +1188,8 @@ def verify_omr_with_gemini_vision(
     http_client_factory: Any = None,
 ) -> OmrVerificationReport:
     """Run structural validation + Gemini Vision OMR verification over ordered source sheet pages."""
+    from app.notation.omr import OMRError
+
     cfg = settings or get_settings()
     has_existing_sources = bool(source_files and any(p.exists() for p, _ in source_files))
     structural_report = evaluate_omr_structure(
@@ -739,6 +1221,7 @@ def verify_omr_with_gemini_vision(
     model_name = (cfg.GEMINI_VISION_MODEL or "gemini-2.5-flash").strip()
     timeout_sec = float(cfg.GEMINI_API_TIMEOUT_SECONDS or 45.0)
     client_cls = http_client_factory or httpx.Client
+    endpoint = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent"
 
     ai_findings: list[OmrFinding] = []
     page_confidences: list[float] = []
@@ -748,13 +1231,43 @@ def verify_omr_with_gemini_vision(
         tmp_path = Path(tmpdir)
         try:
             page_images = _prepare_source_page_images(source_files, tmp_path)
+        except OMRError as exc:
+            if exc.code == "OMR_DEPENDENCY_MISSING":
+                return _verify_via_direct_pdf_fallback(
+                    source_files=source_files,
+                    musicxml=musicxml,
+                    structural_report=structural_report,
+                    model_name=model_name,
+                    api_key=api_key,
+                    endpoint=endpoint,
+                    timeout_sec=timeout_sec,
+                    client_cls=client_cls,
+                    can_revert=can_revert,
+                    applied_finding_ids=applied_finding_ids,
+                )
+            return structural_report.model_copy(
+                update={
+                    "score_status": "ai_failed",
+                    "ai_verified": False,
+                    "ai_confidence": None,
+                    "model_used": model_name,
+                    "ai_error": _sanitize_ai_error_text(
+                        f"Failed preparing sheet music page images for AI verification: {exc}",
+                        api_key,
+                    ),
+                }
+            )
         except Exception as exc:
             return structural_report.model_copy(
                 update={
                     "score_status": "ai_failed",
                     "ai_verified": False,
                     "ai_confidence": None,
-                    "ai_error": f"Failed preparing sheet music page images for AI verification: {exc}",
+                    "model_used": model_name,
+                    "ai_error": _sanitize_ai_error_text(
+                        f"Failed preparing sheet music page images for AI verification: {exc}",
+                        api_key,
+                    ),
                 }
             )
 
@@ -765,6 +1278,7 @@ def verify_omr_with_gemini_vision(
                     "score_status": "ai_failed",
                     "ai_verified": False,
                     "ai_confidence": None,
+                    "model_used": model_name,
                     "ai_error": "No readable sheet music pages could be extracted from the source file.",
                 }
             )
@@ -772,114 +1286,26 @@ def verify_omr_with_gemini_vision(
         summaries = _build_page_measure_summaries(musicxml, len(page_images))
         summary_by_page = {p_num: (m_start, m_end, txt) for p_num, m_start, m_end, txt in summaries}
 
-        endpoint = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent"
         try:
             with client_cls(timeout=timeout_sec) as client:
                 for page_num, img_path in page_images:
                     m_start, m_end, measure_summary = summary_by_page.get(
                         page_num, summaries[-1][1:] if summaries else (1, 1, "")
                     )
-                    img_b64 = base64.b64encode(img_path.read_bytes()).decode("ascii")
-                    prompt_text = (
-                        "You are an Optical Music Recognition (OMR) proofreader verifying extracted MusicXML "
-                        f"against original sheet music page {page_num} of {len(page_images)} "
-                        f"(extracted measures {m_start}-{m_end}).\n"
-                        "Inspect ONLY visible discrepancies between the sheet image and extracted MusicXML summary: "
-                        "missed/wrong accidentals, wrong pitches, missed ties/slurs, tuplets, rhythm durations, "
-                        "chords, fingerings (1-5), and pedal markings.\n"
-                        "CRITICAL RULES:\n"
-                        "1. Do NOT invent notes or markings when the image is unclear or ambiguous.\n"
-                        "2. Return strict JSON: "
-                        '{"page_confidence": <0-100 number>, "findings": [{'
-                        '"measure": <int>, "part_id": <str|null>, "staff": <int|null>, "voice": <str|null>, '
-                        '"category": "accidental|pitch|duration|tie_slur|tuplet|chord|fingering|pedal|rest|other", '
-                        '"severity": "high|medium|low", "description": <concise str>, '
-                        '"confidence": <0-100 number>, '
-                        '"proposed_fix": <null or {"action":"set_accidental|set_pitch|add_tie|add_fingering|add_pedal",'
-                        '"part_id":<str|null>,"measure":<int>,"staff":<int|null>,"voice":<str|null>,'
-                        '"note_index":<0-based #idx from summary>,"step":"C"|"D"|...,"alter":<-2..2>,'
-                        '"octave":<0..9>,"fingering":"1".."5","pedal_type":"start"|"stop"}>}]}.\n'
-                        f"Extracted MusicXML summary for Page {page_num}:\n{measure_summary}"
+                    _verify_single_image_page(
+                        client,
+                        img_path=img_path,
+                        page_num=page_num,
+                        total_pages=len(page_images),
+                        m_start=m_start,
+                        m_end=m_end,
+                        measure_summary=measure_summary,
+                        endpoint=endpoint,
+                        api_key=api_key,
+                        page_confidences=page_confidences,
+                        ai_findings=ai_findings,
+                        page_errors=page_errors,
                     )
-                    body = {
-                        "contents": [
-                            {
-                                "role": "user",
-                                "parts": [
-                                    {"text": prompt_text},
-                                    {"inlineData": {"mimeType": "image/png", "data": img_b64}},
-                                ],
-                            }
-                        ],
-                        "generationConfig": {
-                            "temperature": 0.1,
-                            "responseMimeType": "application/json",
-                        },
-                    }
-                    try:
-                        resp = client.post(
-                            endpoint,
-                            headers={"x-goog-api-key": api_key, "Content-Type": "application/json"},
-                            json=body,
-                        )
-                        if resp.status_code == 429:
-                            page_errors.append(f"Page {page_num}: Gemini rate limit exceeded (429).")
-                            continue
-                        if resp.status_code >= 400:
-                            page_errors.append(f"Page {page_num}: Gemini API HTTP {resp.status_code}.")
-                            continue
-                        parsed = _extract_gemini_json_payload(resp.json())
-                        raw_conf = parsed.get("page_confidence")
-                        if not isinstance(raw_conf, (int, float)) or not math.isfinite(float(raw_conf)):
-                            page_errors.append(f"Page {page_num}: missing numeric page_confidence.")
-                            continue
-                        page_conf = max(0.0, min(100.0, float(raw_conf)))
-                        page_confidences.append(page_conf)
-
-                        raw_findings = parsed.get("findings")
-                        if isinstance(raw_findings, list):
-                            for item in raw_findings[:40]:
-                                if not isinstance(item, dict):
-                                    continue
-                                raw_fix = item.get("proposed_fix")
-                                validated_fix: OmrProposedFix | None = None
-                                if isinstance(raw_fix, dict):
-                                    try:
-                                        validated_fix = OmrProposedFix.model_validate(raw_fix)
-                                    except ValidationError:
-                                        validated_fix = None
-                                try:
-                                    f_conf = item.get("confidence")
-                                    finding = OmrFinding(
-                                        id=f"ai-p{page_num}-{uuid.uuid4().hex[:8]}",
-                                        source="ai_vision",
-                                        page=page_num,
-                                        measure=max(0, int(item.get("measure", m_start))),
-                                        part_id=(
-                                            str(item["part_id"]) if item.get("part_id") is not None else None
-                                        ),
-                                        staff=int(item["staff"]) if item.get("staff") is not None else None,
-                                        voice=str(item["voice"]) if item.get("voice") is not None else None,
-                                        category=str(item.get("category") or "other")[:40],
-                                        severity=(
-                                            str(item.get("severity"))
-                                            if item.get("severity") in ("high", "medium", "low")
-                                            else "medium"
-                                        ),
-                                        description=str(item.get("description") or "").strip()[:400],
-                                        confidence=(
-                                            max(0.0, min(100.0, float(f_conf)))
-                                            if isinstance(f_conf, (int, float))
-                                            else page_conf
-                                        ),
-                                        proposed_fix=validated_fix,
-                                    )
-                                    if finding.description:
-                                        ai_findings.append(finding)
-                                except Exception:
-                                    continue
-                    except (httpx.TimeoutException, httpx.HTTPError, ValueError, json.JSONDecodeError) as exc:
-                        page_errors.append(f"Page {page_num}: {exc}")
         except Exception as exc:
             return structural_report.model_copy(
                 update={
@@ -887,50 +1313,30 @@ def verify_omr_with_gemini_vision(
                     "ai_verified": False,
                     "ai_confidence": None,
                     "model_used": model_name,
-                    "ai_error": f"Gemini Vision request failed: {exc}",
+                    "ai_error": _sanitize_ai_error_text(
+                        f"Gemini Vision request failed: {exc}",
+                        api_key,
+                    ),
                 }
             )
 
-    if not page_confidences:
+    if page_errors or len(page_confidences) < len(page_images):
         return structural_report.model_copy(
             update={
                 "score_status": "ai_failed",
                 "ai_verified": False,
                 "ai_confidence": None,
                 "model_used": model_name,
-                "ai_error": "; ".join(page_errors) if page_errors else "AI Vision verification failed.",
+                "ai_error": "; ".join(page_errors) if page_errors else "AI Vision verification did not complete all pages.",
             }
         )
 
-    ai_conf = round(sum(page_confidences) / float(len(page_confidences)), 1)
-    combined_raw = 0.40 * structural_report.structural_score + 0.60 * ai_conf
-    high_count = sum(1 for f in ai_findings if f.severity == "high")
-    med_count = sum(1 for f in ai_findings if f.severity == "medium")
-    discrepancy_penalty = min(22.0, high_count * 4.0 + med_count * 1.5)
-    final_match = max(0, min(100, int(round(combined_raw - discrepancy_penalty))))
-
-    all_findings = [*structural_report.findings, *ai_findings]
-    all_flagged = sorted({*structural_report.flagged_measures, *(f.measure for f in ai_findings if f.measure > 0)})
-
-    return OmrVerificationReport(
-        omr_match_score=final_match,
-        score_status="verified",
-        structural_score=structural_report.structural_score,
-        rhythm_validity_score=structural_report.rhythm_validity_score,
-        structural_consistency_score=structural_report.structural_consistency_score,
-        ai_verified=True,
-        ai_confidence=ai_conf,
-        source_available=True,
-        source_message=None,
-        total_measures=structural_report.total_measures,
-        valid_rhythm_measures=structural_report.valid_rhythm_measures,
-        flagged_measures=all_flagged,
-        findings=all_findings,
-        content_hash=structural_report.content_hash,
-        verified_at=datetime.now(UTC).isoformat(),
-        model_used=model_name,
-        ai_error="; ".join(page_errors) if page_errors else None,
-        applied_finding_ids=list(applied_finding_ids or []),
+    return _finalize_verified_report(
+        structural_report=structural_report,
+        page_confidences=page_confidences,
+        ai_findings=ai_findings,
+        model_name=model_name,
+        applied_finding_ids=applied_finding_ids,
         can_revert=can_revert,
     )
 

@@ -133,33 +133,99 @@ def validate_musicxml_bytes(data: bytes, filename: str) -> None:
         )
 
 
-def render_pdf_pages_to_images(pdf_path: Path, out_dir: Path, *, dpi: int = 250) -> list[Path]:
-    """Render all PDF pages to high-resolution grayscale/RGB PNGs via PyMuPDF."""
-    try:
-        import pymupdf
-    except ImportError as exc:
+def _import_fitz():
+    """Import PyMuPDF via the standard ``fitz`` module without triggering obsolete fitz collisions."""
+    import warnings
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", FutureWarning)
+        try:
+            import fitz  # type: ignore[import-untyped]
+        except ImportError as exc:
+            raise OMRError(
+                "OMR_DEPENDENCY_MISSING",
+                "PyMuPDF (pymupdf) is required for PDF page rendering.",
+            ) from exc
+
+    if not (hasattr(fitz, "open") and hasattr(fitz, "Matrix")):
         raise OMRError(
             "OMR_DEPENDENCY_MISSING",
             "PyMuPDF (pymupdf) is required for PDF page rendering.",
-        ) from exc
+        )
+    return fitz
+
+
+def render_pdf_pages_to_images(pdf_path: Path, out_dir: Path, *, dpi: int = 250) -> list[Path]:
+    """Validate and render all PDF pages in exact order to PNGs via PyMuPDF."""
+    if not pdf_path.exists() or not pdf_path.is_file():
+        raise OMRError("INVALID_PDF", "PDF source file could not be found.")
+    if dpi < 72 or dpi > 600:
+        raise OMRError("INVALID_RENDER_DPI", f"Invalid render DPI ({dpi}); expected 72-600.")
+
+    try:
+        raw_pdf_bytes = pdf_path.read_bytes()
+    except OSError as exc:
+        raise OMRError("INVALID_PDF", f"Unable to read PDF file: {type(exc).__name__}") from exc
+
+    validate_pdf_bytes(raw_pdf_bytes)
+    fitz = _import_fitz()
 
     out_dir.mkdir(parents=True, exist_ok=True)
     image_paths: list[Path] = []
-    doc = pymupdf.open(str(pdf_path))
     try:
-        zoom = dpi / 72.0
-        matrix = pymupdf.Matrix(zoom, zoom)
-        for idx in range(len(doc)):
-            page = doc[idx]
-            pix = page.get_pixmap(matrix=matrix, alpha=False)
-            img_path = out_dir / f"page_{idx + 1:03d}.png"
-            pix.save(str(img_path))
+        doc = fitz.open(str(pdf_path))
+    except Exception as exc:
+        raise OMRError(
+            "CORRUPTED_PDF",
+            f"PDF file could not be opened for rendering: {type(exc).__name__}",
+        ) from exc
+
+    expected_pages = 0
+    try:
+        if getattr(doc, "needs_pass", False) or getattr(doc, "is_encrypted", False):
+            raise OMRError(
+                "ENCRYPTED_PDF",
+                "Password-protected or encrypted PDFs are not supported. Please unlock the PDF and try again.",
+            )
+        expected_pages = len(doc)
+        if expected_pages <= 0:
+            raise OMRError("EMPTY_PDF", "PDF contains zero pages.")
+
+        zoom = float(dpi) / 72.0
+        matrix = fitz.Matrix(zoom, zoom)
+        for idx in range(expected_pages):
+            page = None
+            pix = None
+            try:
+                page = doc[idx]
+                pix = page.get_pixmap(matrix=matrix, alpha=False)
+                img_path = out_dir / f"page_{idx + 1:03d}.png"
+                pix.save(str(img_path))
+            except OMRError:
+                raise
+            except Exception as exc:
+                raise OMRError(
+                    "CORRUPTED_PDF",
+                    f"Failed to render PDF page {idx + 1} of {expected_pages}: {type(exc).__name__}",
+                ) from exc
+            finally:
+                pix = None
+                page = None
+
+            if not img_path.exists() or img_path.stat().st_size <= 0:
+                raise OMRError(
+                    "CORRUPTED_PDF",
+                    f"Rendered PNG output for PDF page {idx + 1} is empty.",
+                )
             image_paths.append(img_path)
     finally:
         doc.close()
 
-    if not image_paths:
-        raise OMRError("EMPTY_PDF", "No pages could be rendered from the PDF.")
+    if not image_paths or len(image_paths) != expected_pages:
+        raise OMRError(
+            "CORRUPTED_PDF",
+            f"Incomplete PDF rendering: rendered {len(image_paths)} of {expected_pages} pages.",
+        )
     return image_paths
 
 
@@ -661,12 +727,12 @@ def _extract_pdf_footer_texts(pdf_path: Path | None) -> set[str]:
     if pdf_path is None or not pdf_path.exists():
         return set()
     try:
-        import pymupdf
-    except ImportError:
+        fitz = _import_fitz()
+    except OMRError:
         return set()
 
     footer_tokens: set[str] = set()
-    doc = pymupdf.open(str(pdf_path))
+    doc = fitz.open(str(pdf_path))
     try:
         for page in doc:
             page_h = float(page.rect.height or 0.0)

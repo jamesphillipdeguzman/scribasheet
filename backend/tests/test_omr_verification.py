@@ -432,3 +432,501 @@ def test_apply_fixes_revert_and_ownership_endpoints(client, db_session, tmp_path
     revert_data = revert_resp.json()
     assert revert_data["version"] == 3
     assert revert_data["score_json"]["notes"][0]["pitch_midi"] == 65
+
+
+def _make_multipage_test_pdf(pdf_path: Path, page_sizes: list[tuple[int, int]]) -> Path:
+    import fitz
+
+    doc = fitz.open()
+    try:
+        for idx, (w, h) in enumerate(page_sizes, start=1):
+            page = doc.new_page(width=w, height=h)
+            page.insert_text((40, 60), f"Score Page {idx}", fontsize=20)
+        doc.save(str(pdf_path))
+    finally:
+        doc.close()
+    return pdf_path
+
+
+def test_render_pdf_pages_to_images_multipage_order_and_error_cases(tmp_path: Path):
+    import pytest
+
+    from app.notation.omr import OMRError, render_pdf_pages_to_images
+
+    # 1. Valid 3-page PDF renders every page in exact order at verification DPI
+    pdf_path = _make_multipage_test_pdf(
+        tmp_path / "three_pages.pdf",
+        [(300, 400), (400, 500), (350, 450)],
+    )
+    out_dir = tmp_path / "rendered"
+    rendered = render_pdf_pages_to_images(pdf_path, out_dir, dpi=200)
+    assert [p.name for p in rendered] == ["page_001.png", "page_002.png", "page_003.png"]
+    widths: list[int] = []
+    for img_file in rendered:
+        with Image.open(img_file) as im:
+            widths.append(im.width)
+    # 300pt vs 400pt vs 350pt at 200 DPI verifies page order and sufficient resolution
+    assert widths[0] < widths[2] < widths[1]
+    assert widths[0] >= 800
+
+    # 2. Invalid, empty, and corrupted PDFs raise explicit OMRError codes
+    empty_pdf = tmp_path / "empty.pdf"
+    empty_pdf.write_bytes(b"")
+    with pytest.raises(OMRError) as exc_empty:
+        render_pdf_pages_to_images(empty_pdf, tmp_path / "out_empty")
+    assert exc_empty.value.code == "EMPTY_PDF"
+
+    not_pdf = tmp_path / "not_a_pdf.pdf"
+    not_pdf.write_bytes(b"PNG_NOT_A_PDF_DOCUMENT_AT_ALL_000000")
+    with pytest.raises(OMRError) as exc_inv:
+        render_pdf_pages_to_images(not_pdf, tmp_path / "out_inv")
+    assert exc_inv.value.code == "INVALID_PDF"
+
+    corrupt_pdf = tmp_path / "corrupt.pdf"
+    corrupt_pdf.write_bytes(b"%PDF-1.7\n1 0 obj\n<< /Broken /InvalidStream /Root 99 0 R >>\nendobj\n")
+    with pytest.raises(OMRError) as exc_corr:
+        render_pdf_pages_to_images(corrupt_pdf, tmp_path / "out_corr")
+    assert exc_corr.value.code == "CORRUPTED_PDF"
+
+    # Encrypted PDF handling
+    import fitz
+
+    enc_pdf = tmp_path / "encrypted.pdf"
+    doc = fitz.open()
+    try:
+        doc.new_page(width=300, height=400)
+        doc.save(
+            str(enc_pdf),
+            encryption=fitz.PDF_ENCRYPT_AES_128,
+            owner_pw="owner-secret",
+            user_pw="user-secret",
+        )
+    finally:
+        doc.close()
+
+    with pytest.raises(OMRError) as exc_enc:
+        render_pdf_pages_to_images(enc_pdf, tmp_path / "out_enc")
+    assert exc_enc.value.code == "ENCRYPTED_PDF"
+
+
+def test_gemini_vision_rejects_partial_page_failure_and_redacts_timeout_errors(tmp_path: Path):
+    import httpx
+
+    pdf_path = _make_multipage_test_pdf(
+        tmp_path / "partial_fail.pdf",
+        [(400, 550), (400, 550), (400, 550)],
+    )
+    xml = _sample_musicxml(
+        """
+    <measure number="1">
+      <attributes><divisions>4</divisions><time><beats>4</beats><beat-type>4</beat-type></time><clef><sign>G</sign><line>2</line></clef></attributes>
+      <note><pitch><step>C</step><octave>4</octave></pitch><duration>16</duration><type>whole</type></note>
+    </measure>
+    <measure number="2"><print new-page="yes"/><note><pitch><step>D</step><octave>4</octave></pitch><duration>16</duration><type>whole</type></note></measure>
+    <measure number="3"><print new-page="yes"/><note><pitch><step>E</step><octave>4</octave></pitch><duration>16</duration><type>whole</type></note></measure>
+    """
+    )
+
+    class _PartialFailClient:
+        def __init__(self, **_kwargs):
+            self.calls = 0
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def post(self, *_args, **_kwargs):
+            self.calls += 1
+
+            class _Resp:
+                def __init__(self, code: int):
+                    self.status_code = code
+
+                def json(self):
+                    return {"candidates": [{"content": {"parts": [{"text": json.dumps({"page_confidence": 95, "findings": []})}]}}]}
+
+            return _Resp(500 if self.calls == 2 else 200)
+
+    partial_report = verify_omr_with_gemini_vision(
+        xml,
+        source_files=[(pdf_path, "application/pdf")],
+        settings=Settings(GEMINI_API_KEY="test-key-secret-value"),
+        http_client_factory=_PartialFailClient,
+    )
+    assert partial_report.score_status == "ai_failed"
+    assert partial_report.ai_verified is False
+    assert partial_report.ai_confidence is None
+    assert "Page 2" in (partial_report.ai_error or "")
+
+    class _TimeoutClient:
+        def __init__(self, **_kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def post(self, *_args, **_kwargs):
+            raise httpx.ReadTimeout("timed out calling key=test-key-secret-value")
+
+    timeout_report = verify_omr_with_gemini_vision(
+        xml,
+        source_files=[(pdf_path, "application/pdf")],
+        settings=Settings(GEMINI_API_KEY="test-key-secret-value"),
+        http_client_factory=_TimeoutClient,
+    )
+    assert timeout_report.score_status == "ai_failed"
+    assert timeout_report.ai_verified is False
+    assert timeout_report.ai_confidence is None
+    assert "test-key-secret-value" not in (timeout_report.ai_error or "")
+
+
+def test_missing_pymupdf_uses_validated_direct_pdf_fallback_and_enforces_completeness(tmp_path: Path, monkeypatch):
+    from app.notation import omr as omr_module
+
+    pdf_path = _make_multipage_test_pdf(tmp_path / "fallback.pdf", [(400, 550), (400, 550)])
+    corrupt_pdf = tmp_path / "corrupt_no_fitz.pdf"
+    corrupt_pdf.write_bytes(b"%PDF-1.7\nbroken")
+
+    xml = _sample_musicxml(
+        """
+    <measure number="1">
+      <attributes><divisions>4</divisions><time><beats>4</beats><beat-type>4</beat-type></time><clef><sign>G</sign><line>2</line></clef></attributes>
+      <note><pitch><step>F</step><octave>4</octave></pitch><duration>16</duration><type>whole</type></note>
+    </measure>
+    <measure number="2">
+      <print new-page="yes"/>
+      <note><pitch><step>G</step><octave>4</octave></pitch><duration>16</duration><type>whole</type></note>
+    </measure>
+    """
+    )
+
+    def _raise_missing_fitz():
+        raise omr_module.OMRError("OMR_DEPENDENCY_MISSING", "PyMuPDF (pymupdf) is required for PDF page rendering.")
+
+    monkeypatch.setattr(omr_module, "_import_fitz", _raise_missing_fitz)
+
+    seen_calls: list[dict] = []
+
+    class _DirectPdfOkClient:
+        def __init__(self, **_kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def post(self, _url, headers=None, json=None):
+            seen_calls.append(json)
+
+            class _Resp:
+                status_code = 200
+
+                def json(self):
+                    import json as pyjson
+
+                    payload = {
+                        "pages_verified": [1, 2],
+                        "page_confidences": [
+                            {"page": 1, "confidence": 92},
+                            {"page": 2, "confidence": 90},
+                        ],
+                        "findings": [
+                            {
+                                "page": 2,
+                                "measure": 2,
+                                "part_id": "P1",
+                                "category": "pitch",
+                                "severity": "medium",
+                                "description": "Measure 2 on page 2 should be G#4.",
+                                "confidence": 91,
+                            }
+                        ],
+                    }
+                    return {"candidates": [{"content": {"parts": [{"text": pyjson.dumps(payload)}]}}]}
+
+            return _Resp()
+
+    ok_report = verify_omr_with_gemini_vision(
+        xml,
+        source_files=[(pdf_path, "application/pdf")],
+        settings=Settings(GEMINI_API_KEY="fallback-key", GEMINI_VISION_MODEL="gemini-2.5-flash"),
+        http_client_factory=_DirectPdfOkClient,
+    )
+    assert len(seen_calls) == 1
+    inline = seen_calls[0]["contents"][0]["parts"][1]["inlineData"]
+    assert inline["mimeType"] == "application/pdf"
+    assert "Page 1 of 2" in seen_calls[0]["contents"][0]["parts"][0]["text"]
+    assert "Page 2 of 2" in seen_calls[0]["contents"][0]["parts"][0]["text"]
+    assert ok_report.score_status == "verified"
+    assert ok_report.ai_verified is True
+    assert ok_report.ai_confidence == 91.0
+    assert ok_report.findings[0].page == 2
+
+    # Incomplete multi-page response (missing page 2 confirmation) must NOT claim success
+    class _PartialDirectPdfClient:
+        def __init__(self, **_kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def post(self, *_args, **_kwargs):
+            class _Resp:
+                status_code = 200
+
+                def json(self):
+                    import json as pyjson
+
+                    payload = {
+                        "pages_verified": [1],
+                        "page_confidences": [{"page": 1, "confidence": 96}],
+                        "findings": [],
+                    }
+                    return {"candidates": [{"content": {"parts": [{"text": pyjson.dumps(payload)}]}}]}
+
+            return _Resp()
+
+    incomplete_report = verify_omr_with_gemini_vision(
+        xml,
+        source_files=[(pdf_path, "application/pdf")],
+        settings=Settings(GEMINI_API_KEY="fallback-key", GEMINI_VISION_MODEL="gemini-2.5-flash"),
+        http_client_factory=_PartialDirectPdfClient,
+    )
+    assert incomplete_report.score_status == "ai_failed"
+    assert incomplete_report.ai_verified is False
+    assert incomplete_report.ai_confidence is None
+    assert "missing pages" in (incomplete_report.ai_error or "")
+
+    # Corrupted PDF fails cleanly without calling Gemini
+    gemini_called = False
+
+    class _NeverCalledClient:
+        def __init__(self, **_kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def post(self, *_args, **_kwargs):
+            nonlocal gemini_called
+            gemini_called = True
+            raise AssertionError("Gemini should not be called")
+
+    corrupt_report = verify_omr_with_gemini_vision(
+        xml,
+        source_files=[(corrupt_pdf, "application/pdf")],
+        settings=Settings(GEMINI_API_KEY="fallback-key", GEMINI_VISION_MODEL="gemini-2.5-flash"),
+        http_client_factory=_NeverCalledClient,
+    )
+    assert corrupt_report.score_status == "ai_failed"
+    assert corrupt_report.ai_verified is False
+    assert gemini_called is False
+
+    # Unsupported model without PyMuPDF fails cleanly without calling Gemini
+    unsupported_report = verify_omr_with_gemini_vision(
+        xml,
+        source_files=[(pdf_path, "application/pdf")],
+        settings=Settings(GEMINI_API_KEY="fallback-key", GEMINI_VISION_MODEL="text-embedding-004"),
+        http_client_factory=_NeverCalledClient,
+    )
+    assert unsupported_report.score_status == "ai_failed"
+    assert unsupported_report.ai_verified is False
+    assert gemini_called is False
+
+    # Oversized PDF (> MAX_DIRECT_PDF_BYTES) fails cleanly without calling Gemini
+    from app.notation import omr_verification as ov_mod
+
+    monkeypatch.setattr(ov_mod, "MAX_DIRECT_PDF_BYTES", 64)
+    oversized_report = verify_omr_with_gemini_vision(
+        xml,
+        source_files=[(pdf_path, "application/pdf")],
+        settings=Settings(GEMINI_API_KEY="fallback-key", GEMINI_VISION_MODEL="gemini-2.5-flash"),
+        http_client_factory=_NeverCalledClient,
+    )
+    assert oversized_report.score_status == "ai_failed"
+    assert oversized_report.ai_verified is False
+    assert gemini_called is False
+
+
+def test_image_based_verification_still_works_and_api_persists_pdf_confidence(client, db_session, tmp_path: Path, monkeypatch):
+    from unittest.mock import patch
+
+    import httpx
+
+    from app.core.security import create_access_token, hash_password
+    from app.storage.service import storage_service
+
+    # 1. Existing multi-image verification regression check
+    img1 = tmp_path / "sheet_p1.png"
+    img2 = tmp_path / "sheet_p2.png"
+    Image.new("RGB", (500, 700), color="white").save(img1, format="PNG")
+    Image.new("RGB", (500, 700), color="white").save(img2, format="PNG")
+    xml = _sample_musicxml(
+        """
+    <measure number="1">
+      <attributes><divisions>4</divisions><key><fifths>0</fifths></key><time><beats>4</beats><beat-type>4</beat-type></time><clef><sign>G</sign><line>2</line></clef></attributes>
+      <note><pitch><step>C</step><octave>4</octave></pitch><duration>16</duration><type>whole</type></note>
+    </measure>
+    <measure number="2"><print new-page="yes"/><note><pitch><step>E</step><octave>4</octave></pitch><duration>16</duration><type>whole</type></note></measure>
+    """
+    )
+
+    class _ImgGeminiClient:
+        def __init__(self, **_kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def post(self, *_args, **kwargs):
+            parts = kwargs["json"]["contents"][0]["parts"]
+            assert parts[1]["inlineData"]["mimeType"] == "image/png"
+
+            class _Resp:
+                status_code = 200
+
+                def json(self):
+                    return {"candidates": [{"content": {"parts": [{"text": json.dumps({"page_confidence": 94, "findings": []})}]}}]}
+
+            return _Resp()
+
+    img_report = verify_omr_with_gemini_vision(
+        xml,
+        source_files=[(img1, "image/png"), (img2, "image/png")],
+        settings=Settings(GEMINI_API_KEY="img-key"),
+        http_client_factory=_ImgGeminiClient,
+    )
+    assert img_report.ai_verified is True
+    assert img_report.ai_confidence == 94.0
+
+    # 2. Full API endpoint persistence check with multi-page PDF uploaded in storage
+    owner = User(
+        id="omr-pdf-owner",
+        email="omr-pdf-owner@example.com",
+        password_hash=hash_password("secret123"),
+        display_name="PDF Owner",
+    )
+    db_session.add(owner)
+    db_session.flush()
+
+    project = Project(
+        id="proj-omr-pdf-verify",
+        user_id=owner.id,
+        title="Go Tell It On The Mountain",
+        instrument="piano",
+        transcription_mode="satb_pdf",
+        status="ready",
+    )
+    db_session.add(project)
+    db_session.flush()
+
+    pdf_file = _make_multipage_test_pdf(tmp_path / "go_tell_it.pdf", [(450, 620), (450, 620)])
+    pdf_key = storage_service.build_key(owner.id, project.id, "originals", "go_tell_it_on_the_mountain.pdf")
+    storage_service.save_bytes(pdf_key, pdf_file.read_bytes(), content_type="application/pdf")
+
+    xml_key = storage_service.build_key(owner.id, project.id, "musicxml", "score.musicxml")
+    storage_service.save_bytes(xml_key, xml.encode("utf-8"), content_type="application/vnd.recordare.musicxml+xml")
+
+    asset = MediaAsset(
+        project_id=project.id,
+        user_id=owner.id,
+        asset_type="original",
+        storage_path=pdf_key,
+        original_filename="go_tell_it_on_the_mountain.pdf",
+        mime_type="application/pdf",
+        size_bytes=pdf_file.stat().st_size,
+    )
+    db_session.add(asset)
+    db_session.flush()
+
+    db_session.add(
+        TranscriptionJob(
+            project_id=project.id,
+            user_id=owner.id,
+            source_asset_id=asset.id,
+            status="completed",
+            progress=100,
+            current_stage="Completed",
+            engine="omr",
+            settings_json={"mode": "satb_pdf", "source_asset_ids": [asset.id]},
+        )
+    )
+    db_session.add(
+        ProjectScore(
+            project_id=project.id,
+            version=1,
+            score_json={
+                "title": "Go Tell It On The Mountain",
+                "tempo_bpm": 120.0,
+                "tempo_estimated": False,
+                "time_signature": "4/4",
+                "time_signature_estimated": False,
+                "key_signature": "C major",
+                "key_signature_estimated": False,
+                "duration_seconds": 4.0,
+                "tracks": [{"index": 0, "name": "Piano", "instrument": "piano", "clef": "treble", "program": 0, "muted": False}],
+                "notes": [
+                    {"id": "n1", "pitch_midi": 60, "onset_sec": 0.0, "offset_sec": 2.0, "velocity": 80, "track_index": 0},
+                    {"id": "n2", "pitch_midi": 64, "onset_sec": 2.0, "offset_sec": 4.0, "velocity": 80, "track_index": 0},
+                ],
+                "chords": [],
+                "analysis": {"mode": "satb_pdf", "is_active": True},
+            },
+            musicxml_path=xml_key,
+            midi_path=None,
+        )
+    )
+    db_session.commit()
+
+    monkeypatch.setenv("GEMINI_API_KEY", "test-api-verify-key")
+    from app.core.config import get_settings
+
+    get_settings.cache_clear()
+    try:
+        headers = {"Authorization": f"Bearer {create_access_token(owner.id)}"}
+        with patch.object(httpx, "Client", _ImgGeminiClient):
+            res = client.post(
+                f"/api/v1/projects/{project.id}/score/omr-verify",
+                json={"force": True},
+                headers=headers,
+            )
+        assert res.status_code == 200, res.text
+        v_data = res.json()["verification"]
+        assert v_data["ai_verified"] is True
+        assert v_data["ai_confidence"] == 94.0
+        assert v_data["score_status"] == "verified"
+
+        # Verify persistence across subsequent GET /omr-verification
+        get_res = client.get(f"/api/v1/projects/{project.id}/score/omr-verification", headers=headers)
+        assert get_res.status_code == 200
+        assert get_res.json()["verification"]["ai_verified"] is True
+        assert get_res.json()["verification"]["ai_confidence"] == 94.0
+    finally:
+        get_settings.cache_clear()
+
+
+def test_requirements_and_dockerfile_include_pymupdf():
+    backend_dir = Path(__file__).resolve().parents[1]
+    reqs = (backend_dir / "requirements.txt").read_text(encoding="utf-8")
+    lines = [line.strip() for line in reqs.splitlines() if line.strip() and not line.strip().startswith("#")]
+    assert any(line.startswith("pymupdf>=") for line in lines)
+    assert not any(line == "fitz" or line.startswith(("fitz==", "fitz>=", "fitz<=")) for line in lines)
+
+    dockerfile = (backend_dir / "Dockerfile").read_text(encoding="utf-8")
+    assert "requirements.txt" in dockerfile
