@@ -6,6 +6,8 @@ from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 _BACKEND_DIR = Path(__file__).resolve().parents[2]
+DEFAULT_GEMINI_VISION_MODEL: str = "gemini-2.5-flash"
+GEMINI_VISION_FALLBACK_MODELS: tuple[str, ...] = ("gemini-2.5-flash", "gemini-2.5-pro")
 
 
 class Settings(BaseSettings):
@@ -115,7 +117,7 @@ class Settings(BaseSettings):
     WHISPER_MODEL_SIZE: str = "auto"
     SOURCE_SEPARATION_BACKEND: str = "none"
     GEMINI_API_KEY: str = ""
-    GEMINI_VISION_MODEL: str = "gemini-2.5-flash"
+    GEMINI_VISION_MODEL: str = DEFAULT_GEMINI_VISION_MODEL
     GEMINI_API_TIMEOUT_SECONDS: float = 45.0
 
     # Billing (Stripe)

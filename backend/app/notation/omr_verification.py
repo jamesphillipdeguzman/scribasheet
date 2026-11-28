@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import copy
 import hashlib
 import json
 import logging
@@ -19,7 +20,12 @@ import httpx
 from PIL import Image
 from pydantic import BaseModel, Field, ValidationError
 
-from app.core.config import Settings, get_settings
+from app.core.config import (
+    DEFAULT_GEMINI_VISION_MODEL,
+    GEMINI_VISION_FALLBACK_MODELS,
+    Settings,
+    get_settings,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -43,8 +49,31 @@ MAX_DIRECT_PDF_BYTES = 14 * 1024 * 1024
 MAX_DIRECT_PDF_PAGES = 100
 
 
+_NOTE_TYPE_QUARTERS: dict[str, float] = {
+    "maxima": 32.0,
+    "long": 16.0,
+    "breve": 8.0,
+    "whole": 4.0,
+    "half": 2.0,
+    "quarter": 1.0,
+    "eighth": 0.5,
+    "16th": 0.25,
+    "32nd": 0.125,
+    "64th": 0.0625,
+    "128th": 0.03125,
+}
+_VALID_SYLLABIC = frozenset({"single", "begin", "middle", "end"})
+
+
 class OmrProposedFix(BaseModel):
-    action: Literal["set_accidental", "set_pitch", "add_tie", "add_fingering", "add_pedal"]
+    action: Literal[
+        "set_accidental",
+        "set_pitch",
+        "add_tie",
+        "add_fingering",
+        "add_pedal",
+        "replace_measure",
+    ]
     part_id: str | None = None
     measure: int = Field(ge=0, le=9999)
     staff: int | None = Field(default=None, ge=1, le=16)
@@ -55,6 +84,9 @@ class OmrProposedFix(BaseModel):
     octave: int | None = Field(default=None, ge=0, le=9)
     fingering: str | None = None
     pedal_type: Literal["start", "stop"] | None = None
+    measure_xml: str | None = Field(default=None, max_length=65536)
+    change_summary: str | None = Field(default=None, max_length=300)
+    validated: bool = True
 
 
 class OmrFinding(BaseModel):
@@ -69,6 +101,8 @@ class OmrFinding(BaseModel):
     severity: Literal["high", "medium", "low"] = "medium"
     description: str
     confidence: float | None = Field(default=None, ge=0.0, le=100.0)
+    status: Literal["confirmed", "uncertain", "manual_review"] = "confirmed"
+    validation_notes: list[str] = Field(default_factory=list)
     proposed_fix: OmrProposedFix | None = None
 
 
@@ -115,6 +149,140 @@ def _parse_measure_number(raw: str | None, fallback_idx: int) -> int:
     if m:
         return int(m.group(1))
     return fallback_idx + 1
+
+
+def _compute_measure_rhythm_details(
+    measure_el: ET.Element,
+    *,
+    divisions: int,
+    beats: int,
+    beat_type: int,
+) -> dict[str, Any]:
+    """Analyze independent (staff, voice) timelines, tuplets, pitches, and durations in a measure."""
+    expected_ticks = float(divisions) * float(beats) * (4.0 / float(max(1, beat_type)))
+    tol = max(1.0, float(divisions) * 0.04)
+
+    cursor_pos = 0.0
+    last_nonchord_start: dict[tuple[str, str], float] = {}
+    voice_spans: dict[tuple[str, str], float] = {}
+    voice_tuplet_depth: dict[tuple[str, str], int] = {}
+
+    note_elements = 0
+    pitched_note_count = 0
+    malformed_pitches: list[tuple[int, str, int | None]] = []
+    missing_pitch_elements = 0
+    missing_duration_indices: list[int] = []
+    tuplet_errors: list[str] = []
+    staves_with_pitched_notes: set[str] = set()
+
+    for child in measure_el:
+        tag = child.tag.split("}")[-1]
+        if tag == "note":
+            note_elements += 1
+            staff_key = (child.findtext("staff") or "1").strip() or "1"
+            voice_key = (child.findtext("voice") or "1").strip() or "1"
+            vkey = (staff_key, voice_key)
+            is_grace = child.find("grace") is not None
+            is_chord = child.find("chord") is not None
+            is_rest = child.find("rest") is not None
+
+            pitch_el = child.find("pitch")
+            if pitch_el is not None:
+                pitched_note_count += 1
+                staves_with_pitched_notes.add(staff_key)
+                step_txt = (pitch_el.findtext("step") or "").strip().upper()
+                oct_val = _parse_int_text(pitch_el.find("octave"))
+                if step_txt not in VALID_STEPS or oct_val is None or oct_val < 0 or oct_val > 9:
+                    malformed_pitches.append((note_elements, step_txt, oct_val))
+            elif not is_rest and child.find("unpitched") is None:
+                missing_pitch_elements += 1
+
+            # Track <notations><tuplet type="start|stop"> nesting per (staff, voice)
+            tuplet_markers = child.findall("./notations/tuplet")
+            for tup_el in tuplet_markers:
+                t_type = (tup_el.get("type") or "").strip().lower()
+                if t_type == "start":
+                    voice_tuplet_depth[vkey] = voice_tuplet_depth.get(vkey, 0) + 1
+                elif t_type == "stop":
+                    cur_depth = voice_tuplet_depth.get(vkey, 0)
+                    if cur_depth <= 0:
+                        tuplet_errors.append(
+                            f"Staff {staff_key} voice {voice_key} has <tuplet type='stop'/> without matching start."
+                        )
+                    else:
+                        voice_tuplet_depth[vkey] = cur_depth - 1
+
+            if not is_grace:
+                dur_val = _parse_int_text(child.find("duration"))
+                if dur_val is None or dur_val <= 0:
+                    missing_duration_indices.append(note_elements)
+                else:
+                    tm_el = child.find("time-modification")
+                    if tm_el is not None:
+                        actual_n = _parse_int_text(tm_el.find("actual-notes"))
+                        normal_n = _parse_int_text(tm_el.find("normal-notes"))
+                        if actual_n is None or normal_n is None or actual_n <= 0 or normal_n <= 0:
+                            tuplet_errors.append(
+                                f"Note #{note_elements} has invalid <time-modification> ratio."
+                            )
+                        else:
+                            note_type = (child.findtext("type") or "").strip().lower()
+                            base_q = _NOTE_TYPE_QUARTERS.get(note_type)
+                            if base_q is not None:
+                                dot_count = len(child.findall("dot"))
+                                dot_mult = 1.0 + sum(0.5**d for d in range(1, min(dot_count, 3) + 1))
+                                expected_tup_dur = (
+                                    float(divisions) * base_q * dot_mult * (float(normal_n) / float(actual_n))
+                                )
+                                tup_tol = max(1.0, float(divisions) * 0.08)
+                                if abs(float(dur_val) - expected_tup_dur) > tup_tol:
+                                    tuplet_errors.append(
+                                        f"Note #{note_elements} tuplet duration ({dur_val}) does not match "
+                                        f"{actual_n}:{normal_n} {note_type} (~{expected_tup_dur:.2f} ticks)."
+                                    )
+                    elif any((t.get("type") or "").strip().lower() in ("start", "stop") for t in tuplet_markers):
+                        tuplet_errors.append(
+                            f"Note #{note_elements} has <tuplet> bracket without <time-modification> ratio."
+                        )
+
+                    if is_chord:
+                        chord_start = last_nonchord_start.get(vkey, cursor_pos)
+                        voice_spans[vkey] = max(voice_spans.get(vkey, 0.0), chord_start + float(dur_val))
+                    else:
+                        last_nonchord_start[vkey] = cursor_pos
+                        cursor_pos += float(dur_val)
+                        voice_spans[vkey] = max(voice_spans.get(vkey, 0.0), cursor_pos)
+        elif tag == "backup":
+            dur_val = _parse_int_text(child.find("duration"), 0) or 0
+            cursor_pos = max(0.0, cursor_pos - float(max(0, dur_val)))
+        elif tag == "forward":
+            dur_val = _parse_int_text(child.find("duration"), 0) or 0
+            cursor_pos += float(max(0, dur_val))
+            f_voice_el = child.find("voice")
+            if f_voice_el is not None and (f_voice_el.text or "").strip():
+                f_staff = (child.findtext("staff") or "1").strip() or "1"
+                f_voice = (f_voice_el.text or "").strip()
+                f_vkey = (f_staff, f_voice)
+                voice_spans[f_vkey] = max(voice_spans.get(f_vkey, 0.0), cursor_pos)
+
+    for (s_k, v_k), open_cnt in voice_tuplet_depth.items():
+        if open_cnt > 0:
+            tuplet_errors.append(f"Staff {s_k} voice {v_k} has an unclosed <tuplet type='start'/>.")
+
+    max_span = max(voice_spans.values(), default=0.0)
+    return {
+        "expected_ticks": expected_ticks,
+        "tol": tol,
+        "note_elements": note_elements,
+        "pitched_note_count": pitched_note_count,
+        "malformed_pitches": malformed_pitches,
+        "missing_pitch_elements": missing_pitch_elements,
+        "missing_duration_indices": missing_duration_indices,
+        "tuplet_errors": tuplet_errors,
+        "voice_spans": voice_spans,
+        "max_span": max_span,
+        "staves_with_pitched_notes": staves_with_pitched_notes,
+    }
 
 
 def evaluate_omr_structure(
@@ -353,74 +521,63 @@ def evaluate_omr_structure(
                             )
                         )
 
-            expected_ticks = float(divisions) * float(beats) * (4.0 / float(max(1, beat_type)))
-            tol = max(1.0, float(divisions) * 0.025)
+            rhythm = _compute_measure_rhythm_details(
+                measure_el,
+                divisions=divisions,
+                beats=beats,
+                beat_type=beat_type,
+            )
+            expected_ticks = rhythm["expected_ticks"]
+            tol = rhythm["tol"]
+            max_span = rhythm["max_span"]
+            note_elements = rhythm["note_elements"]
+            pitched_note_count += rhythm["pitched_note_count"]
+            consistency_penalties += 2.0 * float(rhythm["missing_pitch_elements"])
 
-            pos = 0
-            last_nonchord_start = 0
-            max_span = 0
-            note_elements = 0
+            for n_idx, step_txt, oct_val in rhythm["malformed_pitches"]:
+                consistency_penalties += 3.0
+                flagged_set.add(m_num)
+                findings.append(
+                    OmrFinding(
+                        id=f"struct-pitch-{part_id}-m{m_num}-{n_idx}",
+                        source="structural",
+                        part_id=part_id,
+                        measure=m_num,
+                        category="malformed_pitch",
+                        severity="medium",
+                        description=f"Measure {m_num} ({part_id}) has an invalid pitch ({step_txt}{oct_val}).",
+                    )
+                )
 
-            for child in measure_el:
-                tag = child.tag.split("}")[-1]
-                if tag == "note":
-                    note_elements += 1
-                    is_grace = child.find("grace") is not None
-                    is_chord = child.find("chord") is not None
-                    is_rest = child.find("rest") is not None
+            for n_idx in rhythm["missing_duration_indices"]:
+                consistency_penalties += 4.0
+                flagged_set.add(m_num)
+                findings.append(
+                    OmrFinding(
+                        id=f"struct-dur-{part_id}-m{m_num}-{n_idx}",
+                        source="structural",
+                        part_id=part_id,
+                        measure=m_num,
+                        category="missing_duration",
+                        severity="high",
+                        description=f"Measure {m_num} ({part_id}) contains a note/rest missing a positive <duration>.",
+                    )
+                )
 
-                    pitch_el = child.find("pitch")
-                    if pitch_el is not None:
-                        pitched_note_count += 1
-                        step_txt = (pitch_el.findtext("step") or "").strip().upper()
-                        oct_val = _parse_int_text(pitch_el.find("octave"))
-                        if step_txt not in VALID_STEPS or oct_val is None or oct_val < 0 or oct_val > 9:
-                            consistency_penalties += 3.0
-                            flagged_set.add(m_num)
-                            findings.append(
-                                OmrFinding(
-                                    id=f"struct-pitch-{part_id}-m{m_num}-{note_elements}",
-                                    source="structural",
-                                    part_id=part_id,
-                                    measure=m_num,
-                                    category="malformed_pitch",
-                                    severity="medium",
-                                    description=f"Measure {m_num} ({part_id}) has an invalid pitch ({step_txt}{oct_val}).",
-                                )
-                            )
-                    elif not is_rest and child.find("unpitched") is None:
-                        consistency_penalties += 2.0
-
-                    if not is_grace:
-                        dur_val = _parse_int_text(child.find("duration"))
-                        if dur_val is None or dur_val <= 0:
-                            consistency_penalties += 4.0
-                            flagged_set.add(m_num)
-                            findings.append(
-                                OmrFinding(
-                                    id=f"struct-dur-{part_id}-m{m_num}-{note_elements}",
-                                    source="structural",
-                                    part_id=part_id,
-                                    measure=m_num,
-                                    category="missing_duration",
-                                    severity="high",
-                                    description=f"Measure {m_num} ({part_id}) contains a note/rest missing a positive <duration>.",
-                                )
-                            )
-                        else:
-                            if is_chord:
-                                max_span = max(max_span, last_nonchord_start + dur_val)
-                            else:
-                                last_nonchord_start = pos
-                                pos += dur_val
-                                max_span = max(max_span, pos)
-                elif tag == "backup":
-                    dur_val = _parse_int_text(child.find("duration"), 0) or 0
-                    pos = max(0, pos - max(0, dur_val))
-                elif tag == "forward":
-                    dur_val = _parse_int_text(child.find("duration"), 0) or 0
-                    pos += max(0, dur_val)
-                    max_span = max(max_span, pos)
+            for t_idx, t_err in enumerate(rhythm["tuplet_errors"], start=1):
+                consistency_penalties += 3.0
+                flagged_set.add(m_num)
+                findings.append(
+                    OmrFinding(
+                        id=f"struct-tuplet-{part_id}-m{m_num}-{t_idx}",
+                        source="structural",
+                        part_id=part_id,
+                        measure=m_num,
+                        category="tuplet",
+                        severity="medium",
+                        description=f"Measure {m_num} ({part_id}): {t_err}",
+                    )
+                )
 
             total_measure_checks += 1
             if note_elements == 0:
@@ -473,7 +630,7 @@ def evaluate_omr_structure(
                         ),
                     )
                 )
-            else:
+            elif not rhythm["tuplet_errors"]:
                 valid_measure_checks += 1
 
         if not has_clef:
@@ -562,6 +719,31 @@ def _format_pitch_label(pitch_el: ET.Element) -> str:
     return f"{step}{acc}{octave}"
 
 
+def _summarize_measure_notes(m_el: ET.Element) -> str:
+    """Format a concise per-note token summary for a single <measure> element."""
+    note_tokens: list[str] = []
+    for n_counter, n_el in enumerate(m_el.findall("./note")):
+        staff_txt = n_el.findtext("staff") or "1"
+        voice_txt = n_el.findtext("voice") or "1"
+        typ_txt = (n_el.findtext("type") or "?").strip()[:2]
+        dot_txt = "." if n_el.find("dot") is not None else ""
+        chord_txt = "+" if n_el.find("chord") is not None else ""
+        ties = [t.get("type") for t in n_el.findall("tie") if t.get("type")]
+        tie_txt = f"~{'/'.join(ties)}" if ties else ""
+        tuplet_txt = "(tup)" if n_el.find("time-modification") is not None else ""
+        fing = n_el.findtext("./notations/technical/fingering")
+        fing_txt = f"[f{fing.strip()}]" if fing else ""
+        if n_el.find("rest") is not None:
+            note_tokens.append(f"#{n_counter}[s{staff_txt}v{voice_txt}]:R({typ_txt}{dot_txt})")
+        else:
+            p_node = n_el.find("pitch")
+            lbl = _format_pitch_label(p_node) if p_node is not None else "?"
+            note_tokens.append(
+                f"#{n_counter}[s{staff_txt}v{voice_txt}]:{chord_txt}{lbl}({typ_txt}{dot_txt}{tuplet_txt}){tie_txt}{fing_txt}"
+            )
+    return " ".join(note_tokens) if note_tokens else "empty"
+
+
 def _build_page_measure_summaries(musicxml: str, page_count: int) -> list[tuple[int, int, int, str]]:
     """Build concise per-page MusicXML measure summaries matched in page order."""
     try:
@@ -614,30 +796,7 @@ def _build_page_measure_summaries(musicxml: str, page_count: int) -> list[tuple[
                 p_measures = p_el.findall("./measure")
                 if m_idx >= len(p_measures):
                     continue
-                m_el = p_measures[m_idx]
-                note_tokens: list[str] = []
-                n_counter = 0
-                for n_el in m_el.findall("./note"):
-                    staff_txt = n_el.findtext("staff") or "1"
-                    voice_txt = n_el.findtext("voice") or "1"
-                    typ_txt = (n_el.findtext("type") or "?").strip()[:2]
-                    dot_txt = "." if n_el.find("dot") is not None else ""
-                    chord_txt = "+" if n_el.find("chord") is not None else ""
-                    ties = [t.get("type") for t in n_el.findall("tie") if t.get("type")]
-                    tie_txt = f"~{'/'.join(ties)}" if ties else ""
-                    tuplet_txt = "(tup)" if n_el.find("time-modification") is not None else ""
-                    fing = n_el.findtext("./notations/technical/fingering")
-                    fing_txt = f"[f{fing.strip()}]" if fing else ""
-                    if n_el.find("rest") is not None:
-                        note_tokens.append(f"#{n_counter}[s{staff_txt}v{voice_txt}]:R({typ_txt}{dot_txt})")
-                    else:
-                        p_node = n_el.find("pitch")
-                        lbl = _format_pitch_label(p_node) if p_node is not None else "?"
-                        note_tokens.append(
-                            f"#{n_counter}[s{staff_txt}v{voice_txt}]:{chord_txt}{lbl}({typ_txt}{dot_txt}{tuplet_txt}){tie_txt}{fing_txt}"
-                        )
-                    n_counter += 1
-                part_chunks.append(f"{pid}:{' '.join(note_tokens) if note_tokens else 'empty'}")
+                part_chunks.append(f"{pid}:{_summarize_measure_notes(p_measures[m_idx])}")
             lines.append(f"m.{m_label_num}: " + " | ".join(part_chunks))
         summaries.append((p_num, first_m_num, last_m_num, "\n".join(lines)))
 
@@ -664,7 +823,61 @@ def _sanitize_ai_error_text(text: str, api_key: str) -> str:
     cleaned = str(text or "").strip()
     if api_key:
         cleaned = cleaned.replace(api_key, "[REDACTED]")
+    cleaned = re.sub(r"([?&](?:api_)?key=)[^&\s]+", r"\1[REDACTED]", cleaned, flags=re.IGNORECASE)
     return cleaned
+
+
+def _normalize_gemini_model_name(raw_model: str | None) -> str:
+    """Normalize a configured Gemini model identifier and supply the single default when empty."""
+    cleaned = (raw_model or "").strip()
+    if cleaned.lower().startswith("models/"):
+        cleaned = cleaned[len("models/") :].strip()
+    return cleaned or DEFAULT_GEMINI_VISION_MODEL
+
+
+def _build_gemini_model_candidates(configured_model: str | None) -> list[str]:
+    """Return deduplicated model order: configured primary -> gemini-2.5-flash -> gemini-2.5-pro."""
+    primary = _normalize_gemini_model_name(configured_model)
+    ordered: list[str] = []
+    for candidate in (primary, *GEMINI_VISION_FALLBACK_MODELS):
+        norm = _normalize_gemini_model_name(candidate)
+        if norm and norm not in ordered:
+            ordered.append(norm)
+    return ordered
+
+
+def _build_gemini_endpoint(model_name: str) -> str:
+    """Construct the Gemini v1beta generateContent REST endpoint URL."""
+    return f"https://generativelanguage.googleapis.com/v1beta/models/{_normalize_gemini_model_name(model_name)}:generateContent"
+
+
+def _promote_model_candidate(candidates: list[str], working_model: str) -> None:
+    """Move ``working_model`` to the front so subsequent pages reuse it without re-hitting 404."""
+    if working_model in candidates and candidates[0] != working_model:
+        candidates.remove(working_model)
+        candidates.insert(0, working_model)
+
+
+def _extract_safe_error_snippet(resp: Any, api_key: str, max_len: int = 300) -> str:
+    """Extract a concise, secret-redacted HTTP error body snippet for diagnostic logs."""
+    raw_body = ""
+    raw_text = getattr(resp, "text", None)
+    if isinstance(raw_text, str) and raw_text.strip():
+        raw_body = raw_text
+    else:
+        json_fn = getattr(resp, "json", None)
+        if callable(json_fn):
+            try:
+                parsed = json_fn()
+                if parsed:
+                    raw_body = json.dumps(parsed, ensure_ascii=True)
+            except Exception:
+                raw_body = ""
+    collapsed = re.sub(r"\s+", " ", raw_body).strip()
+    sanitized = _sanitize_ai_error_text(collapsed, api_key)
+    if len(sanitized) > max_len:
+        return sanitized[: max_len - 3].rstrip() + "..."
+    return sanitized or "<empty response body>"
 
 
 def _normalize_image_file(src_path: Path, out_img: Path, *, max_side: int) -> Path:
@@ -731,6 +944,488 @@ def _extract_gemini_json_payload(response_data: dict[str, Any]) -> dict[str, Any
     return parsed
 
 
+def _extract_measure_lyric_boundary_states(measure_el: ET.Element) -> tuple[dict[str, str], dict[str, str]]:
+    """Return (first_syllabic_by_verse, last_syllabic_by_verse) for a measure."""
+    first_state: dict[str, str] = {}
+    last_state: dict[str, str] = {}
+    for note_el in measure_el.findall("./note"):
+        for lyr_el in note_el.findall("./lyric"):
+            num = (lyr_el.get("number") or "1").strip() or "1"
+            syll = (lyr_el.findtext("syllabic") or "single").strip().lower()
+            if num not in first_state:
+                first_state[num] = syll
+            last_state[num] = syll
+    return first_state, last_state
+
+
+def _extract_measure_tie_boundary(measure_el: ET.Element) -> tuple[set[str], set[str]]:
+    """Return (stopped_pitches_at_start, unclosed_start_pitches_at_end) for a measure."""
+    open_ties: set[str] = set()
+    dangling_stops: set[str] = set()
+    for note_el in measure_el.findall("./note"):
+        p_el = note_el.find("pitch")
+        if p_el is None:
+            continue
+        p_lbl = _format_pitch_label(p_el)
+        types = {(t.get("type") or "").strip().lower() for t in note_el.findall("tie")}
+        if "stop" in types:
+            if p_lbl in open_ties:
+                open_ties.discard(p_lbl)
+            else:
+                dangling_stops.add(p_lbl)
+        if "start" in types:
+            open_ties.add(p_lbl)
+    return dangling_stops, open_ties
+
+
+def validate_measure_patch(
+    original_musicxml: str,
+    *,
+    part_id: str | None,
+    measure_number: int,
+    proposed_measure_xml: str,
+) -> tuple[bool, list[str], ET.Element | None]:
+    """Validate a proposed <measure> XML patch independently against MusicXML rules and surrounding context."""
+    reasons: list[str] = []
+    raw_patch = (proposed_measure_xml or "").strip()
+    if not raw_patch or len(raw_patch) > 65536:
+        return False, ["Proposed measure XML is empty or exceeds maximum allowed size."], None
+
+    try:
+        patch_el = ET.fromstring(raw_patch)
+    except ET.ParseError as exc:
+        return False, [f"Proposed measure XML is malformed: {exc}"], None
+
+    if patch_el.tag.split("}")[-1] != "measure":
+        return False, [f"Proposed patch root element must be <measure>, got <{patch_el.tag}>."], None
+
+    if _parse_measure_number(patch_el.get("number"), -1) != measure_number:
+        reasons.append(
+            f"Patched measure number '{patch_el.get('number')}' does not match target measure {measure_number}."
+        )
+
+    try:
+        orig_root = ET.fromstring(original_musicxml)
+    except ET.ParseError as exc:
+        return False, [f"Original MusicXML cannot be parsed: {exc}"], None
+
+    parts = orig_root.findall("./part")
+    target_part = next((p for p in parts if part_id and p.get("id") == part_id), None)
+    if target_part is None:
+        target_part = parts[0] if (len(parts) == 1 or not part_id) else None
+    if target_part is None:
+        return False, [f"Target part '{part_id}' not found in original score."], None
+
+    measures = target_part.findall("./measure")
+    target_idx: int | None = None
+    active_divisions = 1
+    active_beats = 4
+    active_beat_type = 4
+    orig_declared_attrs = False
+    orig_declared_clef = False
+
+    for idx, m_el in enumerate(measures):
+        m_divisions = active_divisions
+        m_beats = active_beats
+        m_beat_type = active_beat_type
+        m_had_clef = False
+        m_had_time = False
+        for attr_el in m_el.findall("./attributes"):
+            div_val = _parse_int_text(attr_el.find("divisions"))
+            if div_val is not None and div_val > 0:
+                m_divisions = div_val
+            time_el = attr_el.find("time")
+            if time_el is not None:
+                b_val = _parse_int_text(time_el.find("beats"))
+                bt_val = _parse_int_text(time_el.find("beat-type"))
+                if b_val and bt_val and bt_val in (1, 2, 4, 8, 16, 32):
+                    m_beats = b_val
+                    m_beat_type = bt_val
+                    m_had_time = True
+            if attr_el.find("clef") is not None:
+                m_had_clef = True
+
+        if _parse_measure_number(m_el.get("number"), idx) == measure_number:
+            target_idx = idx
+            active_divisions = m_divisions
+            active_beats = m_beats
+            active_beat_type = m_beat_type
+            orig_declared_attrs = m_el.find("./attributes") is not None and (idx == 0 or m_had_time)
+            orig_declared_clef = m_had_clef
+            break
+        active_divisions = m_divisions
+        active_beats = m_beats
+        active_beat_type = m_beat_type
+
+    if target_idx is None:
+        return False, [f"Target measure {measure_number} not found in original score."], None
+
+    orig_measure_el = measures[target_idx]
+    prev_measure_el = measures[target_idx - 1] if target_idx > 0 else None
+    next_measure_el = measures[target_idx + 1] if target_idx + 1 < len(measures) else None
+
+    patch_divisions = active_divisions
+    patch_beats = active_beats
+    patch_beat_type = active_beat_type
+    patch_has_clef = False
+    patch_has_time = False
+    patch_has_divisions = False
+
+    for attr_el in patch_el.findall("./attributes"):
+        div_node = attr_el.find("divisions")
+        if div_node is not None:
+            div_val = _parse_int_text(div_node)
+            if div_val is None or div_val <= 0:
+                reasons.append("Patched measure declares non-positive <divisions>.")
+            else:
+                patch_divisions = div_val
+                patch_has_divisions = True
+        time_el = attr_el.find("time")
+        if time_el is not None:
+            b_val = _parse_int_text(time_el.find("beats"))
+            bt_val = _parse_int_text(time_el.find("beat-type"))
+            if b_val is None or bt_val is None or b_val <= 0 or bt_val not in (1, 2, 4, 8, 16, 32):
+                reasons.append("Patched measure declares an invalid <time> signature.")
+            elif (b_val, bt_val) != (active_beats, active_beat_type):
+                reasons.append(
+                    f"Patched measure alters time signature ({b_val}/{bt_val} vs active {active_beats}/{active_beat_type})."
+                )
+            else:
+                patch_beats = b_val
+                patch_beat_type = bt_val
+                patch_has_time = True
+        for clef_el in attr_el.findall("clef"):
+            sign = (clef_el.findtext("sign") or "").strip()
+            if sign not in VALID_CLEFS:
+                reasons.append(f"Patched measure uses invalid clef sign '{sign}'.")
+            else:
+                patch_has_clef = True
+
+    if target_idx == 0 and orig_declared_attrs:
+        if orig_measure_el.find("./attributes/divisions") is not None and not patch_has_divisions:
+            reasons.append("Measure 1 patch must preserve <divisions>.")
+        if orig_measure_el.find("./attributes/time") is not None and not patch_has_time:
+            reasons.append("Measure 1 patch must preserve opening <time> signature.")
+    if orig_declared_clef and not patch_has_clef:
+        reasons.append(f"Patched measure {measure_number} dropped a required <clef> declaration.")
+
+    orig_rhythm = _compute_measure_rhythm_details(
+        orig_measure_el,
+        divisions=active_divisions,
+        beats=active_beats,
+        beat_type=active_beat_type,
+    )
+    patch_rhythm = _compute_measure_rhythm_details(
+        patch_el,
+        divisions=patch_divisions,
+        beats=patch_beats,
+        beat_type=patch_beat_type,
+    )
+
+    if patch_rhythm["note_elements"] == 0:
+        reasons.append("Patched measure contains no <note> or <rest> elements.")
+    if orig_rhythm["pitched_note_count"] > 0 and patch_rhythm["pitched_note_count"] == 0:
+        reasons.append("Patched measure removes all pitched notes from an active measure.")
+    missing_staves = orig_rhythm["staves_with_pitched_notes"] - patch_rhythm["staves_with_pitched_notes"]
+    if missing_staves:
+        reasons.append(f"Patched measure drops pitched notes on staff {sorted(missing_staves)}.")
+    if patch_rhythm["malformed_pitches"]:
+        reasons.append("Patched measure contains malformed <pitch> elements.")
+    if patch_rhythm["missing_duration_indices"]:
+        reasons.append("Patched measure contains notes missing positive <duration>.")
+    reasons.extend(patch_rhythm["tuplet_errors"])
+
+    expected_ticks = patch_rhythm["expected_ticks"]
+    tol = patch_rhythm["tol"]
+    max_span = patch_rhythm["max_span"]
+    is_implicit_pickup = (patch_el.get("implicit") or "").strip().lower() == "yes" or measure_number == 0
+    is_pickup_allowed = target_idx == 0 and (is_implicit_pickup or (0 < max_span <= expected_ticks + tol))
+    is_final_incomplete = (target_idx == len(measures) - 1) and (0 < max_span <= expected_ticks + tol)
+
+    if max_span > expected_ticks + tol:
+        reasons.append(
+            f"Patched measure {measure_number} still overflows {patch_beats}/{patch_beat_type} "
+            f"({max_span / max(1, patch_divisions):.2f} vs {patch_beats * (4.0 / max(1, patch_beat_type)):.2f} quarter beats)."
+        )
+    elif max_span < expected_ticks - tol and not (is_pickup_allowed or is_final_incomplete):
+        reasons.append(
+            f"Patched measure {measure_number} underflows {patch_beats}/{patch_beat_type} "
+            f"({max_span / max(1, patch_divisions):.2f} vs {patch_beats * (4.0 / max(1, patch_beat_type)):.2f} quarter beats)."
+        )
+
+    # Validate <harmony> placement (valid roots, within bar capacity, no duplicate beat overlap per staff)
+    # and <lyric> attachments & syllable ordering
+    cursor_ticks = 0.0
+    harmony_positions: set[tuple[str, int]] = set()
+    prev_last_syll: dict[str, str] = (
+        _extract_measure_lyric_boundary_states(prev_measure_el)[1]
+        if prev_measure_el is not None
+        else {}
+    )
+    next_first_syll: dict[str, str] = (
+        _extract_measure_lyric_boundary_states(next_measure_el)[0]
+        if next_measure_el is not None
+        else {}
+    )
+    active_syll_state: dict[str, str] = dict(prev_last_syll)
+    seen_verse_in_patch: set[str] = set()
+
+    for child in patch_el:
+        tag = child.tag.split("}")[-1]
+        if tag == "harmony":
+            r_step = (child.findtext("./root/root-step") or "").strip().upper()
+            r_alter = _parse_int_text(child.find("./root/root-alter"), 0)
+            kind_el = child.find("./kind")
+            if r_step not in VALID_STEPS or r_alter is None or r_alter < -2 or r_alter > 2 or kind_el is None:
+                reasons.append("Patched measure contains malformed <harmony> chord symbol.")
+                continue
+            h_staff = (child.findtext("staff") or "1").strip() or "1"
+            h_offset = float(_parse_int_text(child.find("offset"), 0) or 0)
+            h_tick = round(max(0.0, cursor_ticks + h_offset) * 100.0)
+            if cursor_ticks + h_offset >= expected_ticks + tol or cursor_ticks + h_offset < -tol:
+                reasons.append("Patched measure places a <harmony> chord outside measure boundaries.")
+            if (h_staff, h_tick) in harmony_positions:
+                reasons.append(
+                    f"Patched measure {measure_number} has overlapping <harmony> chord symbols at the same rhythmic position."
+                )
+            harmony_positions.add((h_staff, h_tick))
+        elif tag == "note":
+            is_grace = child.find("grace") is not None
+            is_chord = child.find("chord") is not None
+            is_rest = child.find("rest") is not None
+            for lyr_el in child.findall("./lyric"):
+                if is_rest or is_chord:
+                    reasons.append("Patched measure attaches a <lyric> syllable to a rest or chord tone.")
+                l_text = (lyr_el.findtext("text") or "").strip()
+                if not l_text:
+                    reasons.append("Patched measure contains an empty <lyric><text> element.")
+                syll = (lyr_el.findtext("syllabic") or "single").strip().lower()
+                if syll not in _VALID_SYLLABIC:
+                    reasons.append(f"Patched measure has invalid <syllabic> value '{syll}'.")
+                else:
+                    v_num = (lyr_el.get("number") or "1").strip() or "1"
+                    prev_state = active_syll_state.get(v_num, "single")
+                    in_word = prev_state in ("begin", "middle")
+                    if in_word and syll not in ("middle", "end"):
+                        reasons.append(
+                            f"Lyric verse {v_num} expects 'middle' or 'end' syllable continuation, found '{syll}'."
+                        )
+                    elif not in_word and syll in ("middle", "end"):
+                        reasons.append(
+                            f"Lyric verse {v_num} found orphan '{syll}' syllable without preceding 'begin'."
+                        )
+                    active_syll_state[v_num] = syll
+                    seen_verse_in_patch.add(v_num)
+            if not is_grace and not is_chord:
+                dur_val = _parse_int_text(child.find("duration"), 0) or 0
+                cursor_ticks += float(max(0, dur_val))
+        elif tag == "backup":
+            dur_val = _parse_int_text(child.find("duration"), 0) or 0
+            cursor_ticks = max(0.0, cursor_ticks - float(max(0, dur_val)))
+        elif tag == "forward":
+            dur_val = _parse_int_text(child.find("duration"), 0) or 0
+            cursor_ticks += float(max(0, dur_val))
+
+    for v_num, next_first in next_first_syll.items():
+        if v_num not in seen_verse_in_patch:
+            continue
+        end_state = active_syll_state.get(v_num, "single")
+        if next_first in ("middle", "end") and end_state not in ("begin", "middle"):
+            reasons.append(
+                f"Lyric verse {v_num} ends on '{end_state}' before measure {measure_number + 1} continuation '{next_first}'."
+            )
+        elif next_first in ("begin", "single") and end_state in ("begin", "middle"):
+            reasons.append(
+                f"Lyric verse {v_num} leaves unclosed '{end_state}' hyphenation before measure {measure_number + 1}."
+            )
+
+    # Check cross-barline incoming ties when preceding measure exists
+    if prev_measure_el is not None:
+        dangling_stops, _ = _extract_measure_tie_boundary(patch_el)
+        _, prev_open_ties = _extract_measure_tie_boundary(prev_measure_el)
+        bad_stops = dangling_stops - prev_open_ties
+        if bad_stops:
+            reasons.append(
+                f"Patched measure has <tie type='stop'/> on {sorted(bad_stops)} without matching incoming tie."
+            )
+
+    if reasons:
+        return False, list(dict.fromkeys(reasons)), None
+
+    # Full-score splice check
+    spliced_root = copy.deepcopy(orig_root)
+    s_parts = spliced_root.findall("./part")
+    s_part = next((p for p in s_parts if part_id and p.get("id") == part_id), s_parts[0])
+    s_measures = s_part.findall("./measure")
+    s_child_idx = list(s_part).index(s_measures[target_idx])
+    new_measure_el = copy.deepcopy(patch_el)
+    s_part[s_child_idx] = new_measure_el
+
+    if patch_has_divisions and patch_divisions != active_divisions and target_idx + 1 < len(s_measures):
+        following_m = s_measures[target_idx + 1]
+        if following_m.find("./attributes/divisions") is None:
+            f_attr = following_m.find("./attributes")
+            if f_attr is None:
+                f_attr = ET.Element("attributes")
+                following_m.insert(0, f_attr)
+            div_restore = ET.Element("divisions")
+            div_restore.text = str(active_divisions)
+            f_attr.insert(0, div_restore)
+
+    spliced_xml = ET.tostring(spliced_root, encoding="unicode")
+    spliced_report = evaluate_omr_structure(spliced_xml)
+    target_part_id = s_part.get("id") or "P1"
+    for f in spliced_report.findings:
+        if (
+            f.measure == measure_number
+            and (f.part_id is None or f.part_id == target_part_id)
+            and f.category in ("rhythm_overflow", "rhythm_underflow", "missing_duration", "tuplet", "invalid_attributes")
+        ):
+            reasons.append(f.description)
+
+    if reasons:
+        return False, list(dict.fromkeys(reasons)), None
+    return True, [], patch_el
+
+
+def _build_flagged_measure_context(
+    musicxml: str,
+    flagged_measures: list[int],
+    page_m_start: int,
+    page_m_end: int,
+) -> str:
+    """Extract raw MusicXML and adjacent context for flagged measures within [page_m_start, page_m_end]."""
+    targets = [m for m in flagged_measures if page_m_start <= m <= page_m_end][:10]
+    if not targets:
+        return ""
+    try:
+        root = ET.fromstring(musicxml)
+    except ET.ParseError:
+        return ""
+
+    target_set = set(targets)
+    chunks: list[str] = []
+    total_chars = 0
+    for p_idx, part_el in enumerate(root.findall("./part"), start=1):
+        pid = part_el.get("id") or f"P{p_idx}"
+        divisions = 1
+        beats = 4
+        beat_type = 4
+        measures = part_el.findall("./measure")
+        for m_idx, m_el in enumerate(measures):
+            for attr_el in m_el.findall("./attributes"):
+                d_val = _parse_int_text(attr_el.find("divisions"))
+                if d_val and d_val > 0:
+                    divisions = d_val
+                t_el = attr_el.find("time")
+                if t_el is not None:
+                    bv = _parse_int_text(t_el.find("beats"))
+                    btv = _parse_int_text(t_el.find("beat-type"))
+                    if bv and btv:
+                        beats, beat_type = bv, btv
+            m_num = _parse_measure_number(m_el.get("number"), m_idx)
+            if m_num not in target_set:
+                continue
+
+            voices = sorted({(n.findtext("voice") or "1").strip() or "1" for n in m_el.findall("./note")})
+            staves = sorted({_parse_int_text(n.find("staff"), 1) or 1 for n in m_el.findall("./note")})
+
+            adjacent_lines: list[str] = []
+            if m_idx > 0:
+                prev_el = measures[m_idx - 1]
+                prev_num = _parse_measure_number(prev_el.get("number"), m_idx - 1)
+                _, prev_open = _extract_measure_tie_boundary(prev_el)
+                _, prev_syll = _extract_measure_lyric_boundary_states(prev_el)
+                prev_summary = _summarize_measure_notes(prev_el)[:220]
+                boundary_bits = ""
+                if prev_open or prev_syll:
+                    boundary_bits = f" | prev_ties={sorted(prev_open)} prev_syllabic={prev_syll}"
+                adjacent_lines.append(f"  Adjacent m.{prev_num}: {prev_summary}{boundary_bits}")
+
+            if m_idx + 1 < len(measures):
+                next_el = measures[m_idx + 1]
+                next_num = _parse_measure_number(next_el.get("number"), m_idx + 1)
+                next_stops, _ = _extract_measure_tie_boundary(next_el)
+                next_first_syll, _ = _extract_measure_lyric_boundary_states(next_el)
+                next_summary = _summarize_measure_notes(next_el)[:220]
+                next_bits = ""
+                if next_stops or next_first_syll:
+                    next_bits = f" | next_tie_stops={sorted(next_stops)} next_syllabic={next_first_syll}"
+                adjacent_lines.append(f"  Adjacent m.{next_num}: {next_summary}{next_bits}")
+
+            adj_block = ("\n" + "\n".join(adjacent_lines)) if adjacent_lines else ""
+            m_xml = ET.tostring(m_el, encoding="unicode")
+            block = (
+                f"[Flagged Part {pid} Measure {m_num} | active time={beats}/{beat_type}, divisions={divisions}, "
+                f"voices={voices or ['1']}, staves={staves or [1]}]{adj_block}\n"
+                f"{m_xml}"
+            )
+            if total_chars + len(block) > 24000:
+                break
+            chunks.append(block)
+            total_chars += len(block)
+    return "\n\n".join(chunks)
+
+
+def recalculate_omr_report_after_fixes(
+    *,
+    previous_report: OmrVerificationReport,
+    updated_musicxml: str,
+    applied_ids: list[str],
+    source_available: bool,
+    source_message: str | None,
+    can_revert: bool,
+) -> OmrVerificationReport:
+    """Re-run structural validation and recalculate OMR Match after applying validated fixes."""
+    new_structural = evaluate_omr_structure(
+        updated_musicxml,
+        source_available=source_available,
+        source_message=source_message,
+        can_revert=can_revert,
+        applied_finding_ids=applied_ids,
+    )
+    if not previous_report.ai_verified or previous_report.ai_confidence is None:
+        return new_structural
+
+    applied_set = set(applied_ids)
+    remaining_ai = [
+        f
+        for f in previous_report.findings
+        if f.source == "ai_vision" and f.id not in applied_set
+    ]
+    ai_conf = float(previous_report.ai_confidence)
+    combined_raw = 0.40 * new_structural.structural_score + 0.60 * ai_conf
+    high_count = sum(1 for f in remaining_ai if f.severity == "high")
+    med_count = sum(1 for f in remaining_ai if f.severity == "medium")
+    discrepancy_penalty = min(22.0, high_count * 4.0 + med_count * 1.5)
+    final_match = max(0, min(100, int(round(combined_raw - discrepancy_penalty))))
+
+    all_findings = [*new_structural.findings, *remaining_ai]
+    all_flagged = sorted({*new_structural.flagged_measures, *(f.measure for f in remaining_ai if f.measure > 0)})
+
+    return OmrVerificationReport(
+        omr_match_score=final_match,
+        score_status="verified",
+        structural_score=new_structural.structural_score,
+        rhythm_validity_score=new_structural.rhythm_validity_score,
+        structural_consistency_score=new_structural.structural_consistency_score,
+        ai_verified=True,
+        ai_confidence=ai_conf,
+        source_available=source_available,
+        source_message=source_message,
+        total_measures=new_structural.total_measures,
+        valid_rhythm_measures=new_structural.valid_rhythm_measures,
+        flagged_measures=all_flagged,
+        findings=all_findings,
+        content_hash=new_structural.content_hash,
+        verified_at=previous_report.verified_at,
+        model_used=previous_report.model_used,
+        ai_error=None,
+        applied_finding_ids=list(applied_ids),
+        can_revert=can_revert,
+    )
+
+
 def _parse_gemini_findings(
     raw_findings: Any,
     *,
@@ -738,6 +1433,7 @@ def _parse_gemini_findings(
     default_measure: int,
     default_conf: float,
     valid_pages: set[int] | None = None,
+    original_musicxml: str | None = None,
 ) -> list[OmrFinding]:
     if not isinstance(raw_findings, list):
         return []
@@ -758,6 +1454,42 @@ def _parse_gemini_findings(
             if isinstance(raw_page, int) and (valid_pages is None or raw_page in valid_pages):
                 page_num = raw_page
             f_conf = item.get("confidence")
+            eff_conf = (
+                max(0.0, min(100.0, float(f_conf)))
+                if isinstance(f_conf, (int, float))
+                else default_conf
+            )
+            is_uncertain = bool(item.get("uncertain")) or eff_conf < 70.0
+            finding_status: Literal["confirmed", "uncertain", "manual_review"] = (
+                "uncertain" if is_uncertain else "confirmed"
+            )
+            validation_notes: list[str] = []
+
+            if is_uncertain and validated_fix is not None:
+                validated_fix = None
+                validation_notes.append(
+                    "Visual interpretation is uncertain; auto-apply disabled for manual review."
+                )
+
+            if validated_fix is not None and validated_fix.action == "replace_measure":
+                if not validated_fix.measure_xml:
+                    finding_status = "manual_review"
+                    validation_notes.append("Measure repair proposal did not include <measure> XML.")
+                    validated_fix = None
+                elif original_musicxml:
+                    ok, reasons, _ = validate_measure_patch(
+                        original_musicxml,
+                        part_id=validated_fix.part_id or item.get("part_id"),
+                        measure_number=validated_fix.measure,
+                        proposed_measure_xml=validated_fix.measure_xml,
+                    )
+                    if not ok:
+                        finding_status = "manual_review"
+                        validation_notes.extend(reasons)
+                        validated_fix = None
+                    else:
+                        validated_fix = validated_fix.model_copy(update={"validated": True})
+
             finding = OmrFinding(
                 id=f"ai-p{page_num}-{uuid.uuid4().hex[:8]}",
                 source="ai_vision",
@@ -773,11 +1505,9 @@ def _parse_gemini_findings(
                     else "medium"
                 ),
                 description=str(item.get("description") or "").strip()[:400],
-                confidence=(
-                    max(0.0, min(100.0, float(f_conf)))
-                    if isinstance(f_conf, (int, float))
-                    else default_conf
-                ),
+                confidence=eff_conf,
+                status=finding_status,
+                validation_notes=validation_notes,
                 proposed_fix=validated_fix,
             )
             if finding.description:
@@ -794,39 +1524,71 @@ def _build_page_verification_prompt(
     m_start: int,
     m_end: int,
     measure_summary: str,
+    flagged_context: str = "",
 ) -> str:
+    flagged_section = ""
+    if flagged_context:
+        flagged_section = (
+            "\nFlagged Measures Requiring Rhythm / Tuplet / Harmony / Lyric Repair (active context below):\n"
+            f"{flagged_context}\n"
+            "For flagged rhythm_overflow/rhythm_underflow or overlapping chord/lyric measures visible on this page, "
+            'propose action="replace_measure" with complete valid <measure number="...">...</measure> MusicXML preserving '
+            "unaffected pitches/ties/beams/clefs while fixing note/rest durations, independent <voice> timelines with <backup>, "
+            "<time-modification> ratios (e.g. actual-notes=3, normal-notes=2 for quarter/eighth triplets), "
+            "<notations><tuplet type='start|stop'/>, non-overlapping <harmony> positions, and <lyric><syllabic> (single|begin|middle|end). "
+            "Respect the actual time signature, pickups, and incomplete bars. If unclear, set \"uncertain\": true and \"proposed_fix\": null.\n"
+        )
     return (
         "You are an Optical Music Recognition (OMR) proofreader verifying extracted MusicXML "
         f"against original sheet music page {page_num} of {total_pages} "
         f"(extracted measures {m_start}-{m_end}).\n"
         "Inspect ONLY visible discrepancies between the sheet image and extracted MusicXML summary: "
         "missed/wrong accidentals, wrong pitches, missed ties/slurs, tuplets, rhythm durations, "
-        "chords, fingerings (1-5), and pedal markings.\n"
+        "chords, fingerings (1-5), lyrics, and pedal markings.\n"
         "CRITICAL RULES:\n"
         "1. Do NOT invent notes or markings when the image is unclear or ambiguous.\n"
         "2. Return strict JSON: "
         '{"page_confidence": <0-100 number>, "findings": [{'
         '"measure": <int>, "part_id": <str|null>, "staff": <int|null>, "voice": <str|null>, '
-        '"category": "accidental|pitch|duration|tie_slur|tuplet|chord|fingering|pedal|rest|other", '
-        '"severity": "high|medium|low", "description": <concise str>, '
+        '"category": "accidental|pitch|duration|rhythm_overflow|rhythm_underflow|tie_slur|tuplet|chord|lyric|fingering|pedal|rest|other", '
+        '"severity": "high|medium|low", "uncertain": <bool>, "description": <concise str>, '
         '"confidence": <0-100 number>, '
-        '"proposed_fix": <null or {"action":"set_accidental|set_pitch|add_tie|add_fingering|add_pedal",'
+        '"proposed_fix": <null or {"action":"set_accidental|set_pitch|add_tie|add_fingering|add_pedal|replace_measure",'
         '"part_id":<str|null>,"measure":<int>,"staff":<int|null>,"voice":<str|null>,'
         '"note_index":<0-based #idx from summary>,"step":"C"|"D"|...,"alter":<-2..2>,'
-        '"octave":<0..9>,"fingering":"1".."5","pedal_type":"start"|"stop"}>}]}.\n'
+        '"octave":<0..9>,"fingering":"1".."5","pedal_type":"start"|"stop",'
+        '"change_summary":<concise repair summary|null>,"measure_xml":"<measure ...>...</measure>"|null}>}]}.\n'
         f"Extracted MusicXML summary for Page {page_num}:\n{measure_summary}"
+        f"{flagged_section}"
     )
+
+
+def _is_not_found_400_payload(resp: Any) -> bool:
+    """Return True only when an HTTP 400 body explicitly carries Gemini error.status == NOT_FOUND."""
+    json_fn = getattr(resp, "json", None)
+    if not callable(json_fn):
+        return False
+    try:
+        parsed = json_fn()
+    except Exception:
+        return False
+    if isinstance(parsed, dict):
+        err = parsed.get("error")
+        if isinstance(err, dict) and str(err.get("status") or "").strip().upper() == "NOT_FOUND":
+            return True
+    return False
 
 
 def _post_gemini_multimodal(
     client: Any,
     *,
-    endpoint: str,
+    model_candidates: list[str],
     api_key: str,
     prompt_text: str,
     mime_type: str,
     payload_bytes: bytes,
-) -> dict[str, Any]:
+) -> tuple[dict[str, Any], str]:
+    """Post multimodal request to Gemini Vision with controlled HTTP 404 model fallback."""
     encoded = base64.b64encode(payload_bytes).decode("ascii")
     body = {
         "contents": [
@@ -843,16 +1605,45 @@ def _post_gemini_multimodal(
             "responseMimeType": "application/json",
         },
     }
-    resp = client.post(
-        endpoint,
-        headers={"x-goog-api-key": api_key, "Content-Type": "application/json"},
-        json=body,
-    )
-    if resp.status_code == 429:
-        raise ValueError("Gemini rate limit exceeded (429).")
-    if resp.status_code >= 400:
-        raise ValueError(f"Gemini API HTTP {resp.status_code}.")
-    return _extract_gemini_json_payload(resp.json())
+    candidates = model_candidates or [DEFAULT_GEMINI_VISION_MODEL]
+    tried: list[str] = []
+    for idx, candidate in enumerate(candidates):
+        tried.append(candidate)
+        endpoint = _build_gemini_endpoint(candidate)
+        resp = client.post(
+            endpoint,
+            headers={"x-goog-api-key": api_key, "Content-Type": "application/json"},
+            json=body,
+        )
+        if resp.status_code == 429:
+            raise ValueError("Gemini rate limit exceeded (429).")
+        if resp.status_code == 404:
+            snippet = _extract_safe_error_snippet(resp, api_key)
+            logger.warning(
+                "Gemini Vision request failed: model=%s status=%d body=%s",
+                candidate,
+                resp.status_code,
+                snippet,
+            )
+            if idx + 1 < len(candidates):
+                continue
+            raise ValueError(f"Gemini API HTTP 404 (models tried: {', '.join(tried)}).")
+        if resp.status_code == 400:
+            snippet = _extract_safe_error_snippet(resp, api_key)
+            logger.warning(
+                "Gemini Vision request failed: model=%s status=%d body=%s",
+                candidate,
+                resp.status_code,
+                snippet,
+            )
+            if _is_not_found_400_payload(resp) and idx + 1 < len(candidates):
+                continue
+            raise ValueError("Gemini API HTTP 400.")
+        if resp.status_code >= 400:
+            raise ValueError(f"Gemini API HTTP {resp.status_code}.")
+        return _extract_gemini_json_payload(resp.json()), candidate
+
+    raise ValueError(f"Gemini API HTTP 404 (models tried: {', '.join(tried)}).")
 
 
 def _verify_single_image_page(
@@ -864,32 +1655,36 @@ def _verify_single_image_page(
     m_start: int,
     m_end: int,
     measure_summary: str,
-    endpoint: str,
+    flagged_context: str = "",
+    original_musicxml: str | None = None,
+    model_candidates: list[str],
     api_key: str,
     page_confidences: list[float],
     ai_findings: list[OmrFinding],
     page_errors: list[str],
-) -> None:
+) -> str | None:
     prompt_text = _build_page_verification_prompt(
         page_num=page_num,
         total_pages=total_pages,
         m_start=m_start,
         m_end=m_end,
         measure_summary=measure_summary,
+        flagged_context=flagged_context,
     )
     try:
-        parsed = _post_gemini_multimodal(
+        parsed, resolved_model = _post_gemini_multimodal(
             client,
-            endpoint=endpoint,
+            model_candidates=model_candidates,
             api_key=api_key,
             prompt_text=prompt_text,
             mime_type="image/png",
             payload_bytes=img_path.read_bytes(),
         )
+        _promote_model_candidate(model_candidates, resolved_model)
         raw_conf = parsed.get("page_confidence")
         if not isinstance(raw_conf, (int, float)) or not math.isfinite(float(raw_conf)):
             page_errors.append(f"Page {page_num}: missing numeric page_confidence.")
-            return
+            return resolved_model
         page_conf = max(0.0, min(100.0, float(raw_conf)))
         page_confidences.append(page_conf)
         ai_findings.extend(
@@ -898,10 +1693,13 @@ def _verify_single_image_page(
                 default_page=page_num,
                 default_measure=m_start,
                 default_conf=page_conf,
+                original_musicxml=original_musicxml,
             )
         )
+        return resolved_model
     except (httpx.TimeoutException, httpx.HTTPError, ValueError, json.JSONDecodeError) as exc:
         page_errors.append(f"Page {page_num}: {_sanitize_ai_error_text(str(exc), api_key)}")
+        return None
 
 
 def _verify_via_direct_pdf_fallback(
@@ -909,9 +1707,8 @@ def _verify_via_direct_pdf_fallback(
     source_files: list[tuple[Path, str]],
     musicxml: str,
     structural_report: OmrVerificationReport,
-    model_name: str,
+    model_candidates: list[str],
     api_key: str,
-    endpoint: str,
     timeout_sec: float,
     client_cls: Any,
     can_revert: bool,
@@ -920,22 +1717,26 @@ def _verify_via_direct_pdf_fallback(
     """Fallback when PyMuPDF is missing: send validated PDF bytes with application/pdf to Gemini."""
     from app.notation.omr import OMRError, validate_pdf_bytes
 
+    primary_model = model_candidates[0] if model_candidates else DEFAULT_GEMINI_VISION_MODEL
+    resolved_model_holder = [primary_model]
+
     def _fail(msg: str) -> OmrVerificationReport:
         return structural_report.model_copy(
             update={
                 "score_status": "ai_failed",
                 "ai_verified": False,
                 "ai_confidence": None,
-                "model_used": model_name,
+                "model_used": resolved_model_holder[0],
                 "ai_error": _sanitize_ai_error_text(msg, api_key),
             }
         )
 
-    if not _model_supports_direct_pdf(model_name):
+    if not _model_supports_direct_pdf(primary_model):
         return _fail(
             "PyMuPDF (pymupdf) is required for PDF page rendering, and the configured "
-            f"model '{model_name}' does not support direct PDF verification fallback."
+            f"model '{primary_model}' does not support direct PDF verification fallback."
         )
+    active_candidates = [m for m in model_candidates if _model_supports_direct_pdf(m)] or [primary_model]
 
     prepared_items: list[tuple[str, Path, int, int, bytes]] = []
     total_pages = 0
@@ -971,7 +1772,7 @@ def _verify_via_direct_pdf_fallback(
                 "score_status": "ai_failed",
                 "ai_verified": False,
                 "ai_confidence": None,
-                "model_used": model_name,
+                "model_used": resolved_model_holder[0],
                 "ai_error": "No readable sheet music pages could be extracted from the source file.",
             }
         )
@@ -994,7 +1795,10 @@ def _verify_via_direct_pdf_fallback(
                         m_start, m_end, measure_summary = summary_by_page.get(
                             p_start, summaries[-1][1:] if summaries else (1, 1, "")
                         )
-                        _verify_single_image_page(
+                        flagged_ctx = _build_flagged_measure_context(
+                            musicxml, structural_report.flagged_measures, m_start, m_end
+                        )
+                        used_m = _verify_single_image_page(
                             client,
                             img_path=out_img,
                             page_num=p_start,
@@ -1002,12 +1806,16 @@ def _verify_via_direct_pdf_fallback(
                             m_start=m_start,
                             m_end=m_end,
                             measure_summary=measure_summary,
-                            endpoint=endpoint,
+                            flagged_context=flagged_ctx,
+                            original_musicxml=musicxml,
+                            model_candidates=active_candidates,
                             api_key=api_key,
                             page_confidences=page_confidences,
                             ai_findings=ai_findings,
                             page_errors=page_errors,
                         )
+                        if used_m:
+                            resolved_model_holder[0] = used_m
                         continue
 
                     # Direct multi-page PDF chunk
@@ -1023,6 +1831,18 @@ def _verify_via_direct_pdf_fallback(
                         page_blocks.append(
                             f"--- Page {p_num} of {total_pages} (measures {ms}-{me}) ---\n{txt}"
                         )
+                    flagged_pdf_ctx = _build_flagged_measure_context(
+                        musicxml, structural_report.flagged_measures, first_m, last_m
+                    )
+                    flagged_pdf_section = ""
+                    if flagged_pdf_ctx:
+                        flagged_pdf_section = (
+                            "\nFlagged Measures Requiring Rhythm / Tuplet / Harmony / Lyric Repair:\n"
+                            f"{flagged_pdf_ctx}\n"
+                            'For flagged measures, propose action="replace_measure" with valid complete <measure> XML '
+                            "preserving unaffected pitches/ties/beams/clefs while fixing durations, voices, tuplets, "
+                            "<harmony>, and <lyric> syllables. If unclear, set \"uncertain\": true and \"proposed_fix\": null.\n"
+                        )
 
                     prompt_text = (
                         "You are an Optical Music Recognition (OMR) proofreader verifying extracted MusicXML "
@@ -1032,7 +1852,7 @@ def _verify_via_direct_pdf_fallback(
                         f"{p_start} through {p_end} — do not stop after page 1.\n"
                         "Inspect ONLY visible discrepancies between the PDF pages and extracted MusicXML summary: "
                         "missed/wrong accidentals, wrong pitches, missed ties/slurs, tuplets, rhythm durations, "
-                        "chords, fingerings (1-5), and pedal markings.\n"
+                        "chords, fingerings (1-5), lyrics, and pedal markings.\n"
                         "CRITICAL RULES:\n"
                         "1. Do NOT invent notes or markings when a page is unclear or ambiguous.\n"
                         "2. Return strict JSON confirming every verified page number and per-page confidence: "
@@ -1040,24 +1860,28 @@ def _verify_via_direct_pdf_fallback(
                         '"page_confidences": [{"page": <int>, "confidence": <0-100 number>}], '
                         '"findings": [{"page": <int>, "measure": <int>, "part_id": <str|null>, '
                         '"staff": <int|null>, "voice": <str|null>, '
-                        '"category": "accidental|pitch|duration|tie_slur|tuplet|chord|fingering|pedal|rest|other", '
-                        '"severity": "high|medium|low", "description": <concise str>, '
+                        '"category": "accidental|pitch|duration|rhythm_overflow|rhythm_underflow|tie_slur|tuplet|chord|lyric|fingering|pedal|rest|other", '
+                        '"severity": "high|medium|low", "uncertain": <bool>, "description": <concise str>, '
                         '"confidence": <0-100 number>, '
-                        '"proposed_fix": <null or {"action":"set_accidental|set_pitch|add_tie|add_fingering|add_pedal",'
+                        '"proposed_fix": <null or {"action":"set_accidental|set_pitch|add_tie|add_fingering|add_pedal|replace_measure",'
                         '"part_id":<str|null>,"measure":<int>,"staff":<int|null>,"voice":<str|null>,'
                         '"note_index":<0-based #idx from summary>,"step":"C"|"D"|...,"alter":<-2..2>,'
-                        '"octave":<0..9>,"fingering":"1".."5","pedal_type":"start"|"stop"}>}]}.\n'
+                        '"octave":<0..9>,"fingering":"1".."5","pedal_type":"start"|"stop",'
+                        '"change_summary":<concise repair summary|null>,"measure_xml":"<measure ...>...</measure>"|null}>}]}.\n'
                         "Extracted MusicXML summaries by page:\n" + "\n\n".join(page_blocks)
+                        + flagged_pdf_section
                     )
                     try:
-                        parsed = _post_gemini_multimodal(
+                        parsed, used_m = _post_gemini_multimodal(
                             client,
-                            endpoint=endpoint,
+                            model_candidates=active_candidates,
                             api_key=api_key,
                             prompt_text=prompt_text,
                             mime_type="application/pdf",
                             payload_bytes=raw_bytes,
                         )
+                        _promote_model_candidate(active_candidates, used_m)
+                        resolved_model_holder[0] = used_m
                         conf_by_page: dict[int, float] = {}
                         raw_pc_list = parsed.get("page_confidences")
                         if isinstance(raw_pc_list, list):
@@ -1114,6 +1938,7 @@ def _verify_via_direct_pdf_fallback(
                                 default_measure=first_m,
                                 default_conf=avg_chunk_conf,
                                 valid_pages=expected_set,
+                                original_musicxml=musicxml,
                             )
                         )
                     except (httpx.TimeoutException, httpx.HTTPError, ValueError, json.JSONDecodeError) as exc:
@@ -1130,7 +1955,7 @@ def _verify_via_direct_pdf_fallback(
         structural_report=structural_report,
         page_confidences=page_confidences,
         ai_findings=ai_findings,
-        model_name=model_name,
+        model_name=resolved_model_holder[0],
         applied_finding_ids=applied_finding_ids,
         can_revert=can_revert,
     )
@@ -1292,6 +2117,9 @@ def verify_omr_with_gemini_vision(
                     m_start, m_end, measure_summary = summary_by_page.get(
                         page_num, summaries[-1][1:] if summaries else (1, 1, "")
                     )
+                    flagged_ctx = _build_flagged_measure_context(
+                        musicxml, structural_report.flagged_measures, m_start, m_end
+                    )
                     _verify_single_image_page(
                         client,
                         img_path=img_path,
@@ -1300,6 +2128,8 @@ def verify_omr_with_gemini_vision(
                         m_start=m_start,
                         m_end=m_end,
                         measure_summary=measure_summary,
+                        flagged_context=flagged_ctx,
+                        original_musicxml=musicxml,
                         endpoint=endpoint,
                         api_key=api_key,
                         page_confidences=page_confidences,
@@ -1335,7 +2165,7 @@ def verify_omr_with_gemini_vision(
         structural_report=structural_report,
         page_confidences=page_confidences,
         ai_findings=ai_findings,
-        model_name=model_name,
+        model_name=resolved_model_holder[0],
         applied_finding_ids=applied_finding_ids,
         can_revert=can_revert,
     )
@@ -1369,13 +2199,56 @@ def apply_omr_proposed_fixes(
             skipped_ids.append(finding_id)
             continue
 
+        part_measures = part_el.findall("./measure")
         target_measure: ET.Element | None = None
-        for idx, m_el in enumerate(part_el.findall("./measure")):
+        target_m_idx: int | None = None
+        active_divisions = 1
+        for idx, m_el in enumerate(part_measures):
+            m_div = _parse_int_text(m_el.find("./attributes/divisions"))
+            if m_div and m_div > 0:
+                active_divisions = m_div
             if _parse_measure_number(m_el.get("number"), idx) == fix.measure:
                 target_measure = m_el
+                target_m_idx = idx
                 break
-        if target_measure is None:
+        if target_measure is None or target_m_idx is None:
             skipped_ids.append(finding_id)
+            continue
+
+        if fix.action == "replace_measure":
+            if not fix.measure_xml or not fix.validated:
+                skipped_ids.append(finding_id)
+                continue
+            current_xml = ET.tostring(root, encoding="unicode")
+            ok, _reasons, validated_patch_el = validate_measure_patch(
+                current_xml,
+                part_id=fix.part_id or part_el.get("id"),
+                measure_number=fix.measure,
+                proposed_measure_xml=fix.measure_xml,
+            )
+            if not ok or validated_patch_el is None:
+                skipped_ids.append(finding_id)
+                continue
+            child_idx = list(part_el).index(target_measure)
+            replacement_el = copy.deepcopy(validated_patch_el)
+            part_el[child_idx] = replacement_el
+            new_div = _parse_int_text(replacement_el.find("./attributes/divisions"))
+            if (
+                new_div
+                and new_div > 0
+                and new_div != active_divisions
+                and target_m_idx + 1 < len(part_measures)
+            ):
+                following_m = part_measures[target_m_idx + 1]
+                if following_m.find("./attributes/divisions") is None:
+                    f_attr = following_m.find("./attributes")
+                    if f_attr is None:
+                        f_attr = ET.Element("attributes")
+                        following_m.insert(0, f_attr)
+                    div_restore = ET.Element("divisions")
+                    div_restore.text = str(active_divisions)
+                    f_attr.insert(0, div_restore)
+            applied_ids.append(finding_id)
             continue
 
         all_notes = target_measure.findall("./note")

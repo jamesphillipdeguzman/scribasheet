@@ -334,7 +334,7 @@ export interface ArchiveValidationPreview {
 }
 
 export interface OmrProposedFix {
-  action: "set_accidental" | "set_pitch" | "add_tie" | "add_fingering" | "add_pedal";
+  action: "set_accidental" | "set_pitch" | "add_tie" | "add_fingering" | "add_pedal" | "replace_measure";
   part_id?: string | null;
   measure: number;
   staff?: number | null;
@@ -345,6 +345,9 @@ export interface OmrProposedFix {
   octave?: number | null;
   fingering?: string | null;
   pedal_type?: "start" | "stop" | null;
+  measure_xml?: string | null;
+  change_summary?: string | null;
+  validated?: boolean;
 }
 
 export interface OmrFinding {
@@ -359,6 +362,8 @@ export interface OmrFinding {
   severity: "high" | "medium" | "low";
   description: string;
   confidence?: number | null;
+  status?: "confirmed" | "uncertain" | "manual_review";
+  validation_notes?: string[];
   proposed_fix?: OmrProposedFix | null;
 }
 

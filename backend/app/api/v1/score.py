@@ -35,6 +35,7 @@ from app.notation.omr_verification import (
     apply_omr_proposed_fixes,
     compute_musicxml_hash,
     evaluate_omr_structure,
+    recalculate_omr_report_after_fixes,
     verify_omr_with_gemini_vision,
 )
 from app.notation.piano_playability import apply_piano_playability, normalize_playability_smoothing
@@ -999,114 +1000,158 @@ def apply_omr_verification_fixes(
     db: Session = Depends(get_db),
 ):
     """Apply user-reviewed AI OMR corrections safely, preserving original snapshot for revert."""
-    score_row = db.query(ProjectScore).filter(ProjectScore.project_id == project.id).first()
-    if not score_row:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Project score not found.")
+    with _project_recovery_lock(project.id):
+        db.expire_all()
+        score_row = db.query(ProjectScore).filter(ProjectScore.project_id == project.id).first()
+        if not score_row:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Project score not found.")
 
-    resolved_title = resolve_project_score_title(project.title)
-    musicxml_str = _read_score_musicxml_text(score_row, resolved_title)
-    if not musicxml_str:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="MusicXML score file is missing from storage.")
+        resolved_title = resolve_project_score_title(project.title)
+        musicxml_str = _read_score_musicxml_text(score_row, resolved_title)
+        if not musicxml_str:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="MusicXML score file is missing from storage.",
+            )
 
-    score_json = dict(score_row.score_json or {})
-    analysis = dict(score_json.get("analysis") or {})
-    stored_raw = analysis.get("omr_verification")
-    if not isinstance(stored_raw, dict):
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="No OMR verification report exists yet for this score.",
+        score_json = dict(score_row.score_json or {})
+        analysis = dict(score_json.get("analysis") or {})
+        stored_raw = analysis.get("omr_verification")
+        if not isinstance(stored_raw, dict):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="No OMR verification report exists yet for this score.",
+            )
+
+        report = OmrVerificationReport.model_validate(stored_raw)
+        findings_by_id = {
+            f.id: f
+            for f in report.findings
+            if f.proposed_fix is not None and f.status == "confirmed" and f.proposed_fix.validated
+        }
+        selected_fixes: list[tuple[str, OmrProposedFix]] = []
+        for fid in payload.finding_ids:
+            f_obj = findings_by_id.get(fid)
+            if f_obj and f_obj.proposed_fix is not None:
+                selected_fixes.append((fid, f_obj.proposed_fix))
+
+        if not selected_fixes:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="None of the selected findings include a validated MusicXML correction.",
+            )
+
+        backup_key = analysis.get("omr_original_musicxml_path")
+        if not isinstance(backup_key, str) or not backup_key or not storage_service.exists(backup_key):
+            backup_key = storage_service.build_key(current_user.id, project.id, "omr_backup", "original.musicxml")
+            storage_service.save_bytes(
+                backup_key,
+                musicxml_str.encode("utf-8"),
+                content_type="application/vnd.recordare.musicxml+xml",
+            )
+
+        patched_xml, applied_ids, skipped_ids = apply_omr_proposed_fixes(musicxml_str, selected_fixes)
+        if not applied_ids:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail="No selected corrections could be safely applied to the current MusicXML structure.",
+            )
+
+        branded_xml = apply_scribasheet_musicxml_branding(patched_xml, title=resolved_title, force_title=True)
+        try:
+            _validate_musicxml_document(branded_xml, require_notes=False)
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=f"Repaired MusicXML failed structural validation: {exc}",
+            ) from exc
+
+        satb_mode_val = (
+            "keep_original"
+            if str(analysis.get("mode") or "") == "satb_pdf" and len(score_json.get("tracks") or []) == 1
+            else "auto_satb"
+        )
+        rebuilt_score, _, _, _ = musicxml_to_satb_score_data(
+            branded_xml,
+            title=resolved_title,
+            satb_mode=satb_mode_val,
         )
 
-    report = OmrVerificationReport.model_validate(stored_raw)
-    findings_by_id = {f.id: f for f in report.findings if f.proposed_fix is not None}
-    selected_fixes: list[tuple[str, OmrProposedFix]] = []
-    for fid in payload.finding_ids:
-        f_obj = findings_by_id.get(fid)
-        if f_obj and f_obj.proposed_fix is not None:
-            selected_fixes.append((fid, f_obj.proposed_fix))
+        merged_analysis = dict(analysis)
+        merged_analysis["omr_original_musicxml_path"] = backup_key
+        prev_applied = list(merged_analysis.get("omr_applied_finding_ids") or [])
+        all_applied = [*prev_applied, *[fid for fid in applied_ids if fid not in prev_applied]]
+        merged_analysis["omr_applied_finding_ids"] = all_applied
 
-    if not selected_fixes:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="None of the selected findings include an applicable MusicXML correction.",
+        source_assets, source_msg = _resolve_omr_source_assets(db, project)
+        refreshed_report = recalculate_omr_report_after_fixes(
+            previous_report=report,
+            updated_musicxml=branded_xml,
+            applied_ids=all_applied,
+            source_available=len(source_assets) > 0,
+            source_message=source_msg,
+            can_revert=True,
         )
+        merged_analysis["omr_verification"] = refreshed_report.model_dump()
+        rebuilt_score.analysis = {**(rebuilt_score.analysis or {}), **merged_analysis}
 
-    backup_key = analysis.get("omr_original_musicxml_path")
-    if not isinstance(backup_key, str) or not backup_key or not storage_service.exists(backup_key):
-        backup_key = storage_service.build_key(current_user.id, project.id, "omr_backup", "original.musicxml")
+        midi_bytes = score_data_to_midi_bytes(rebuilt_score)
+        old_xml_key = score_row.musicxml_path
+        old_midi_key = score_row.midi_path
+        xml_key = storage_service.build_key(current_user.id, project.id, "musicxml", "score.musicxml")
+        midi_key: str | None = None
+        branded_bytes = branded_xml.encode("utf-8")
+
         storage_service.save_bytes(
-            backup_key,
-            musicxml_str.encode("utf-8"),
+            xml_key,
+            branded_bytes,
             content_type="application/vnd.recordare.musicxml+xml",
         )
+        try:
+            verified_xml = storage_service.read_bytes(xml_key)
+            if not verified_xml or verified_xml != branded_bytes:
+                raise StorageError("Saved repaired MusicXML could not be verified in storage.")
 
-    patched_xml, applied_ids, skipped_ids = apply_omr_proposed_fixes(musicxml_str, selected_fixes)
-    if not applied_ids:
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-            detail="No selected corrections could be safely applied to the current MusicXML structure.",
+            midi_key = storage_service.build_key(current_user.id, project.id, "midi", "score.mid")
+            storage_service.save_bytes(midi_key, midi_bytes, content_type="audio/midi")
+
+            score_row.version = int(score_row.version or 1) + 1
+            score_row.score_json = rebuilt_score.model_dump()
+            score_row.musicxml_path = xml_key
+            score_row.midi_path = midi_key
+            db.commit()
+            db.refresh(score_row)
+        except Exception:
+            db.rollback()
+            for new_key in (xml_key, midi_key):
+                if new_key:
+                    try:
+                        storage_service.delete(new_key)
+                    except Exception:
+                        pass
+            raise
+
+        delete_unreferenced_storage_keys(
+            db,
+            [
+                old_xml_key if old_xml_key not in (xml_key, backup_key) else None,
+                old_midi_key if old_midi_key != midi_key else None,
+            ],
         )
 
-    branded_xml = apply_scribasheet_musicxml_branding(patched_xml, title=resolved_title, force_title=True)
-    satb_mode_val = "keep_original" if str(analysis.get("mode") or "") == "satb_pdf" and len(score_json.get("tracks") or []) == 1 else "auto_satb"
-    rebuilt_score, _, _, _ = musicxml_to_satb_score_data(
-        branded_xml,
-        title=resolved_title,
-        satb_mode=satb_mode_val,
-    )
-
-    merged_analysis = dict(analysis)
-    merged_analysis["omr_original_musicxml_path"] = backup_key
-    prev_applied = list(merged_analysis.get("omr_applied_finding_ids") or [])
-    all_applied = [*prev_applied, *[fid for fid in applied_ids if fid not in prev_applied]]
-    merged_analysis["omr_applied_finding_ids"] = all_applied
-
-    source_assets, source_msg = _resolve_omr_source_assets(db, project)
-    refreshed_report = evaluate_omr_structure(
-        branded_xml,
-        source_available=len(source_assets) > 0,
-        source_message=source_msg,
-        can_revert=True,
-        applied_finding_ids=all_applied,
-    )
-    merged_analysis["omr_verification"] = refreshed_report.model_dump()
-    rebuilt_score.analysis = {**(rebuilt_score.analysis or {}), **merged_analysis}
-
-    midi_bytes = score_data_to_midi_bytes(rebuilt_score)
-    old_xml_key = score_row.musicxml_path
-    old_midi_key = score_row.midi_path
-    xml_key = storage_service.build_key(current_user.id, project.id, "musicxml", "score.musicxml")
-    midi_key = storage_service.build_key(current_user.id, project.id, "midi", "score.mid")
-    storage_service.save_bytes(xml_key, branded_xml.encode("utf-8"), content_type="application/vnd.recordare.musicxml+xml")
-    storage_service.save_bytes(midi_key, midi_bytes, content_type="audio/midi")
-
-    score_row.version = int(score_row.version or 1) + 1
-    score_row.score_json = rebuilt_score.model_dump()
-    score_row.musicxml_path = xml_key
-    score_row.midi_path = midi_key
-    db.commit()
-    db.refresh(score_row)
-    delete_unreferenced_storage_keys(
-        db,
-        [
-            old_xml_key if old_xml_key not in (xml_key, backup_key) else None,
-            old_midi_key if old_midi_key != midi_key else None,
-        ],
-    )
-
-    return OmrApplyFixesResponse(
-        score=ProjectScoreResponse(
-            id=score_row.id,
-            project_id=score_row.project_id,
-            version=score_row.version,
-            score_json=score_row.score_json,
-            musicxml=branded_xml,
-            updated_at=score_row.updated_at,
-        ),
-        verification=refreshed_report,
-        applied_ids=applied_ids,
-        skipped_ids=skipped_ids,
-    )
+        return OmrApplyFixesResponse(
+            score=ProjectScoreResponse(
+                id=score_row.id,
+                project_id=score_row.project_id,
+                version=score_row.version,
+                score_json=score_row.score_json,
+                musicxml=branded_xml,
+                updated_at=score_row.updated_at,
+            ),
+            verification=refreshed_report,
+            applied_ids=applied_ids,
+            skipped_ids=skipped_ids,
+        )
 
 
 @router.post("/projects/{project_id}/score/omr-revert", response_model=ProjectScoreResponse)

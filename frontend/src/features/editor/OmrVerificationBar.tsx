@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   CheckCircle2,
@@ -65,10 +65,26 @@ export function OmrVerificationBar({
   const [expanded, setExpanded] = useState(false);
   const [isVerifying, setIsVerifying] = useState(false);
   const [isApplying, setIsApplying] = useState(false);
+  const isApplyingRef = useRef(false);
   const [isReverting, setIsReverting] = useState(false);
   const [isRestoring, setIsRestoring] = useState(false);
   const [confirmRetranscribe, setConfirmRetranscribe] = useState(false);
-  const [selectedFindingIds, setSelectedFindingIds] = useState<Set<string>>(new Set());
+  const [selectedFindingIds, setSelectedFindingIds] = useState<Set<string>>(() => {
+    if (!initialReport) return new Set();
+    const appliedSet = new Set(initialReport.applied_finding_ids || []);
+    return new Set(
+      (initialReport.findings || [])
+        .filter(
+          (f) =>
+            !appliedSet.has(f.id) &&
+            Boolean(f.proposed_fix) &&
+            f.status !== "uncertain" &&
+            f.status !== "manual_review" &&
+            f.proposed_fix?.validated !== false,
+        )
+        .map((f) => f.id),
+    );
+  });
   const [dismissedIds, setDismissedIds] = useState<Set<string>>(new Set());
   const [actionError, setActionError] = useState<string | null>(null);
   const [actionNotice, setActionNotice] = useState<string | null>(null);
@@ -81,6 +97,18 @@ export function OmrVerificationBar({
       .then((res) => {
         if (cancelled || !res) return;
         setStatusData(res);
+        const appliedSet = new Set(res.verification.applied_finding_ids || []);
+        const validIds = (res.verification.findings || [])
+          .filter(
+            (f) =>
+              !appliedSet.has(f.id) &&
+              Boolean(f.proposed_fix) &&
+              f.status !== "uncertain" &&
+              f.status !== "manual_review" &&
+              f.proposed_fix?.validated !== false,
+          )
+          .map((f) => f.id);
+        setSelectedFindingIds(new Set(validIds));
       })
       .catch(() => {
         // Keep initialReport if verification fetch fails transiently
@@ -100,9 +128,21 @@ export function OmrVerificationBar({
     );
   }, [dismissedIds, report]);
 
-  const fixableFindings = useMemo(
-    () => visibleFindings.filter((f) => Boolean(f.proposed_fix)),
+  const actionableFindings = useMemo(
+    () =>
+      visibleFindings.filter(
+        (f) =>
+          Boolean(f.proposed_fix) &&
+          f.status !== "uncertain" &&
+          f.status !== "manual_review" &&
+          f.proposed_fix?.validated !== false,
+      ),
     [visibleFindings],
+  );
+
+  const actionableMeasureCount = useMemo(
+    () => new Set(actionableFindings.map((f) => f.measure)).size,
+    [actionableFindings],
   );
 
   const handleRunVisionVerify = async () => {
@@ -114,7 +154,13 @@ export function OmrVerificationBar({
       setStatusData(res);
       setExpanded(true);
       const fixIds = (res.verification.findings || [])
-        .filter((f) => Boolean(f.proposed_fix))
+        .filter(
+          (f) =>
+            Boolean(f.proposed_fix) &&
+            f.status !== "uncertain" &&
+            f.status !== "manual_review" &&
+            f.proposed_fix?.validated !== false,
+        )
         .map((f) => f.id);
       setSelectedFindingIds(new Set(fixIds));
       if (res.verification.score_status === "ai_unavailable" || res.verification.score_status === "ai_failed") {
@@ -123,8 +169,12 @@ export function OmrVerificationBar({
             "AI Vision verification is currently unavailable.",
         );
       } else if (res.verification.ai_verified) {
+        const aiCount = res.verification.findings.filter((f) => f.source === "ai_vision").length;
+        const confirmedCount = fixIds.length;
         setActionNotice(
-          `AI Vision verified ${res.verification.findings.filter((f) => f.source === "ai_vision").length} finding(s). Review before applying.`,
+          confirmedCount > 0
+            ? `AI Vision verified ${aiCount} finding(s) with ${confirmedCount} validated repair proposal(s). Review before applying.`
+            : `AI Vision verified ${aiCount} finding(s).`,
         );
       }
     } catch (err) {
@@ -135,9 +185,16 @@ export function OmrVerificationBar({
     }
   };
 
-  const handleApplySelected = async () => {
-    const ids = Array.from(selectedFindingIds);
-    if (ids.length === 0) return;
+  const handleApplySelected = async (idsOverride?: string[]) => {
+    const actionableIdSet = new Set(actionableFindings.map((f) => f.id));
+    const ids = (
+      idsOverride ??
+      (selectedFindingIds.size > 0
+        ? Array.from(selectedFindingIds)
+        : actionableFindings.map((f) => f.id))
+    ).filter((id) => actionableIdSet.has(id));
+    if (ids.length === 0 || isApplyingRef.current) return;
+    isApplyingRef.current = true;
     setActionError(null);
     setActionNotice(null);
     setIsApplying(true);
@@ -159,15 +216,28 @@ export function OmrVerificationBar({
               can_restore_previous: false,
             },
       );
-      setSelectedFindingIds(new Set());
+      const nextApplied = new Set(res.verification.applied_finding_ids || []);
+      const remainingFixIds = (res.verification.findings || [])
+        .filter(
+          (f) =>
+            !nextApplied.has(f.id) &&
+            !dismissedIds.has(f.id) &&
+            Boolean(f.proposed_fix) &&
+            f.status !== "uncertain" &&
+            f.status !== "manual_review" &&
+            f.proposed_fix?.validated !== false,
+        )
+        .map((f) => f.id);
+      setSelectedFindingIds(new Set(remainingFixIds));
       setActionNotice(
-        `Applied ${res.applied_ids.length} correction(s) to the canonical score.${
+        `Applied ${res.applied_ids.length} validated correction(s) to the canonical score (OMR Match: ${res.verification.omr_match_score}%).${
           res.skipped_ids.length > 0 ? ` (${res.skipped_ids.length} skipped safely.)` : ""
         }`,
       );
     } catch (err) {
       setActionError(err instanceof Error ? err.message : "Failed applying selected OMR fixes.");
     } finally {
+      isApplyingRef.current = false;
       setIsApplying(false);
     }
   };
@@ -282,7 +352,7 @@ export function OmrVerificationBar({
           <button
             type="button"
             data-testid="omr-ai-verify-btn"
-            disabled={isVerifying || isJobRunning}
+            disabled={isVerifying || isApplying || isJobRunning}
             onClick={() => void handleRunVisionVerify()}
             title={
               !sourceAvailable
@@ -294,6 +364,20 @@ export function OmrVerificationBar({
             {isVerifying ? <Loader2 className="h-3 w-3 animate-spin" /> : <Sparkles className="h-3 w-3" />}
             {aiVerified ? "AI Vision Repair" : "AI Vision Verify"}
           </button>
+
+          {actionableFindings.length > 0 && (
+            <button
+              type="button"
+              data-testid="omr-apply-header-btn"
+              disabled={isApplying || isVerifying || isJobRunning}
+              onClick={() => void handleApplySelected()}
+              title="Apply validated AI Vision measure fixes and save to storage"
+              className="inline-flex h-7 items-center gap-1 rounded-md border border-emerald-500 bg-emerald-600 px-2.5 text-[11px] font-semibold text-white hover:bg-emerald-700 disabled:opacity-50"
+            >
+              {isApplying ? <Loader2 className="h-3 w-3 animate-spin" /> : <CheckCircle2 className="h-3 w-3" />}
+              Apply AI Vision Fixes ({actionableMeasureCount} {actionableMeasureCount === 1 ? "measure" : "measures"})
+            </button>
+          )}
         </div>
       </div>
 
@@ -388,7 +472,13 @@ export function OmrVerificationBar({
           ) : (
             <div className="space-y-1.5 max-h-60 overflow-y-auto pr-1">
               {visibleFindings.map((f) => {
-                const hasFix = Boolean(f.proposed_fix);
+                const isUncertain = f.status === "uncertain";
+                const isManualReview = f.status === "manual_review";
+                const hasValidFix =
+                  Boolean(f.proposed_fix) &&
+                  !isUncertain &&
+                  !isManualReview &&
+                  f.proposed_fix?.validated !== false;
                 const checked = selectedFindingIds.has(f.id);
                 return (
                   <div
@@ -397,7 +487,7 @@ export function OmrVerificationBar({
                     className="flex items-start justify-between gap-2 rounded-md border border-stone-200 bg-white px-2.5 py-1.5 text-[11px] dark:border-[#27273A] dark:bg-[#11111B]"
                   >
                     <label className="flex items-start gap-2 min-w-0 flex-1 cursor-pointer">
-                      {hasFix && (
+                      {hasValidFix && (
                         <input
                           type="checkbox"
                           checked={checked}
@@ -426,13 +516,43 @@ export function OmrVerificationBar({
                           <span>m.{f.measure}</span>
                           {f.part_id && <span className="opacity-70">({f.part_id})</span>}
                           <span className="opacity-70">[{f.category}]</span>
-                          {hasFix && (
-                            <span className="rounded bg-violet-100 px-1 py-0.5 text-[9px] text-violet-800 dark:bg-violet-500/20 dark:text-violet-200">
-                              Fix: {f.proposed_fix?.action}
+                          {hasValidFix && (
+                            <span className="rounded bg-emerald-100 px-1.5 py-0.5 text-[9px] font-semibold text-emerald-900 dark:bg-emerald-500/20 dark:text-emerald-200">
+                              Confirmed Fix: {f.proposed_fix?.action}
+                            </span>
+                          )}
+                          {isUncertain && (
+                            <span className="rounded bg-amber-100 px-1.5 py-0.5 text-[9px] font-semibold text-amber-900 dark:bg-amber-500/20 dark:text-amber-200">
+                              Uncertain — Manual Review
+                            </span>
+                          )}
+                          {isManualReview && (
+                            <span className="rounded bg-red-100 px-1.5 py-0.5 text-[9px] font-semibold text-red-900 dark:bg-red-500/20 dark:text-red-200">
+                              Manual Review
                             </span>
                           )}
                         </div>
                         <p className="mt-0.5 text-stone-700 dark:text-[#C4C4D4]">{f.description}</p>
+                        {f.proposed_fix?.change_summary && (
+                          <p className="mt-0.5 text-[10px] text-emerald-800 dark:text-emerald-300">
+                            Proposed change: {f.proposed_fix.change_summary}
+                          </p>
+                        )}
+                        {f.validation_notes && f.validation_notes.length > 0 && (
+                          <p className="mt-0.5 text-[10px] text-amber-800 dark:text-amber-300">
+                            Validation: {f.validation_notes.join(" ")}
+                          </p>
+                        )}
+                        {f.proposed_fix?.action === "replace_measure" && f.proposed_fix.measure_xml && (
+                          <details className="mt-1">
+                            <summary className="cursor-pointer text-[10px] text-violet-700 dark:text-violet-300">
+                              Inspect proposed measure XML
+                            </summary>
+                            <pre className="mt-1 max-h-28 overflow-auto rounded border border-stone-200 bg-stone-50 p-1.5 font-mono text-[10px] text-stone-800 dark:border-[#27273A] dark:bg-[#09090F] dark:text-slate-200">
+                              {f.proposed_fix.measure_xml}
+                            </pre>
+                          </details>
+                        )}
                       </div>
                     </label>
                     <button
@@ -457,7 +577,7 @@ export function OmrVerificationBar({
 
           <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
             <div className="text-[11px] text-amber-700 dark:text-amber-300">
-              {hasUnsavedChanges && fixableFindings.length > 0
+              {hasUnsavedChanges && actionableFindings.length > 0
                 ? "Note: Save or review your manual edits before applying AI fixes."
                 : ""}
             </div>
@@ -474,7 +594,7 @@ export function OmrVerificationBar({
                   Revert to Original OMR
                 </button>
               )}
-              {fixableFindings.length > 0 && (
+              {actionableFindings.length > 0 && (
                 <button
                   type="button"
                   data-testid="omr-apply-fixes-btn"

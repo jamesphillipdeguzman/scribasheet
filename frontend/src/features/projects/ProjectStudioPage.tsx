@@ -1633,6 +1633,15 @@ export function ProjectStudioPage() {
                     void handleStartTranscription(baseSettings);
                   }}
                   onScoreReplaced={(resp: ProjectScoreResponse) => {
+                    if (autosaveTimerRef.current) {
+                      clearTimeout(autosaveTimerRef.current);
+                      autosaveTimerRef.current = null;
+                    }
+                    scoreEditGenRef.current += 1;
+                    if (scoreData) {
+                      setUndoStack((s) => [...s.slice(-29), { scoreData, musicxml }]);
+                      setRedoStack([]);
+                    }
                     setScoreData(resp.score_json);
                     setScoreVersion(resp.version);
                     if (resp.musicxml !== null) {
@@ -1641,6 +1650,8 @@ export function ProjectStudioPage() {
                       );
                     }
                     setSaveStatus("saved");
+                    setSaveError(null);
+                    void queryClient.invalidateQueries({ queryKey: ["score", projectId] });
                     void queryClient.invalidateQueries({ queryKey: ["project", projectId] });
                   }}
                 />
