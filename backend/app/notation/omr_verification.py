@@ -2043,10 +2043,10 @@ def verify_omr_with_gemini_vision(
             }
         )
 
-    model_name = (cfg.GEMINI_VISION_MODEL or "gemini-2.5-flash").strip()
+    model_candidates = _build_gemini_model_candidates(cfg.GEMINI_VISION_MODEL)
+    resolved_model = model_candidates[0]
     timeout_sec = float(cfg.GEMINI_API_TIMEOUT_SECONDS or 45.0)
     client_cls = http_client_factory or httpx.Client
-    endpoint = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent"
 
     ai_findings: list[OmrFinding] = []
     page_confidences: list[float] = []
@@ -2062,9 +2062,8 @@ def verify_omr_with_gemini_vision(
                     source_files=source_files,
                     musicxml=musicxml,
                     structural_report=structural_report,
-                    model_name=model_name,
+                    model_candidates=model_candidates,
                     api_key=api_key,
-                    endpoint=endpoint,
                     timeout_sec=timeout_sec,
                     client_cls=client_cls,
                     can_revert=can_revert,
@@ -2075,7 +2074,7 @@ def verify_omr_with_gemini_vision(
                     "score_status": "ai_failed",
                     "ai_verified": False,
                     "ai_confidence": None,
-                    "model_used": model_name,
+                    "model_used": resolved_model,
                     "ai_error": _sanitize_ai_error_text(
                         f"Failed preparing sheet music page images for AI verification: {exc}",
                         api_key,
@@ -2088,7 +2087,7 @@ def verify_omr_with_gemini_vision(
                     "score_status": "ai_failed",
                     "ai_verified": False,
                     "ai_confidence": None,
-                    "model_used": model_name,
+                    "model_used": resolved_model,
                     "ai_error": _sanitize_ai_error_text(
                         f"Failed preparing sheet music page images for AI verification: {exc}",
                         api_key,
@@ -2103,7 +2102,7 @@ def verify_omr_with_gemini_vision(
                     "score_status": "ai_failed",
                     "ai_verified": False,
                     "ai_confidence": None,
-                    "model_used": model_name,
+                    "model_used": resolved_model,
                     "ai_error": "No readable sheet music pages could be extracted from the source file.",
                 }
             )
@@ -2120,7 +2119,7 @@ def verify_omr_with_gemini_vision(
                     flagged_ctx = _build_flagged_measure_context(
                         musicxml, structural_report.flagged_measures, m_start, m_end
                     )
-                    _verify_single_image_page(
+                    used_m = _verify_single_image_page(
                         client,
                         img_path=img_path,
                         page_num=page_num,
@@ -2130,19 +2129,21 @@ def verify_omr_with_gemini_vision(
                         measure_summary=measure_summary,
                         flagged_context=flagged_ctx,
                         original_musicxml=musicxml,
-                        endpoint=endpoint,
+                        model_candidates=model_candidates,
                         api_key=api_key,
                         page_confidences=page_confidences,
                         ai_findings=ai_findings,
                         page_errors=page_errors,
                     )
+                    if used_m:
+                        resolved_model = used_m
         except Exception as exc:
             return structural_report.model_copy(
                 update={
                     "score_status": "ai_failed",
                     "ai_verified": False,
                     "ai_confidence": None,
-                    "model_used": model_name,
+                    "model_used": resolved_model,
                     "ai_error": _sanitize_ai_error_text(
                         f"Gemini Vision request failed: {exc}",
                         api_key,
@@ -2156,7 +2157,7 @@ def verify_omr_with_gemini_vision(
                 "score_status": "ai_failed",
                 "ai_verified": False,
                 "ai_confidence": None,
-                "model_used": model_name,
+                "model_used": resolved_model,
                 "ai_error": "; ".join(page_errors) if page_errors else "AI Vision verification did not complete all pages.",
             }
         )
@@ -2165,7 +2166,7 @@ def verify_omr_with_gemini_vision(
         structural_report=structural_report,
         page_confidences=page_confidences,
         ai_findings=ai_findings,
-        model_name=resolved_model_holder[0],
+        model_name=resolved_model,
         applied_finding_ids=applied_finding_ids,
         can_revert=can_revert,
     )

@@ -930,3 +930,153 @@ def test_requirements_and_dockerfile_include_pymupdf():
 
     dockerfile = (backend_dir / "Dockerfile").read_text(encoding="utf-8")
     assert "requirements.txt" in dockerfile
+
+
+def test_gemini_default_model_url_normalization_and_controlled_404_fallback(tmp_path: Path, caplog):
+    import logging
+
+    import httpx
+
+    from app.core.config import DEFAULT_GEMINI_VISION_MODEL
+    from app.notation.omr_verification import (
+        _build_gemini_endpoint,
+        _build_gemini_model_candidates,
+    )
+
+    # 1. Single default model source of truth & clean v1beta URL construction
+    assert DEFAULT_GEMINI_VISION_MODEL == "gemini-2.5-flash"
+    assert Settings(GEMINI_API_KEY="k").GEMINI_VISION_MODEL == "gemini-2.5-flash"
+    assert (
+        _build_gemini_endpoint("models/gemini-2.5-flash")
+        == "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent"
+    )
+
+    # Candidate ordering & deduplication
+    assert _build_gemini_model_candidates("gemini-custom-old") == [
+        "gemini-custom-old",
+        "gemini-2.5-flash",
+        "gemini-2.5-pro",
+    ]
+    assert _build_gemini_model_candidates("models/gemini-2.5-flash") == [
+        "gemini-2.5-flash",
+        "gemini-2.5-pro",
+    ]
+    assert _build_gemini_model_candidates("gemini-2.5-pro") == [
+        "gemini-2.5-pro",
+        "gemini-2.5-flash",
+    ]
+
+    img1 = tmp_path / "p1.png"
+    img2 = tmp_path / "p2.png"
+    Image.new("RGB", (300, 400), color="white").save(img1, format="PNG")
+    Image.new("RGB", (300, 400), color="white").save(img2, format="PNG")
+    xml = _sample_musicxml(
+        """
+    <measure number="1">
+      <attributes><divisions>4</divisions><time><beats>4</beats><beat-type>4</beat-type></time><clef><sign>G</sign><line>2</line></clef></attributes>
+      <note><pitch><step>C</step><octave>4</octave></pitch><duration>16</duration><type>whole</type></note>
+    </measure>
+    <measure number="2"><print new-page="yes"/><note><pitch><step>D</step><octave>4</octave></pitch><duration>16</duration><type>whole</type></note></measure>
+    """
+    )
+
+    secret_key = "SUPER-SECRET-KEY-999"
+
+    class _FallbackResponse:
+        def __init__(self, status_code: int, text: str = "", payload: dict | None = None):
+            self.status_code = status_code
+            self.text = text
+            self._payload = payload or {}
+
+        def json(self):
+            return self._payload
+
+    # 2. Configured old model -> 404, gemini-2.5-flash -> 404, gemini-2.5-pro -> 200; page 2 uses latched pro model directly
+    called_urls: list[str] = []
+
+    class _FallbackChainClient:
+        def __init__(self, **_kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def post(self, url: str, **_kwargs):
+            called_urls.append(url)
+            if "/models/gemini-1.5-flash:generateContent" in url:
+                return _FallbackResponse(404, text=f"models/gemini-1.5-flash NOT_FOUND key={secret_key} " + ("x" * 400))
+            if "/models/gemini-2.5-flash:generateContent" in url:
+                return _FallbackResponse(404, text="gemini-2.5-flash not enabled for test")
+            return _FallbackResponse(
+                200,
+                payload={"candidates": [{"content": {"parts": [{"text": json.dumps({"page_confidence": 91, "findings": []})}]}}]},
+            )
+
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="app.notation.omr_verification"):
+        report = verify_omr_with_gemini_vision(
+            xml,
+            source_files=[(img1, "image/png"), (img2, "image/png")],
+            settings=Settings(GEMINI_API_KEY=secret_key, GEMINI_VISION_MODEL="gemini-1.5-flash"),
+            http_client_factory=_FallbackChainClient,
+        )
+
+    assert report.ai_verified is True
+    assert report.model_used == "gemini-2.5-pro"
+    assert called_urls == [
+        "https://generativelanguage.googleapis.com/v1beta/models/gemini-1.5-flash:generateContent",
+        "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent",
+        "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:generateContent",
+        # Page 2 immediately reuses latched gemini-2.5-pro without re-hitting 404s
+        "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:generateContent",
+    ]
+    # Logs contain model name, status 404, truncated snippet, and NO API key
+    warn_text = "\n".join(rec.getMessage() for rec in caplog.records)
+    assert "gemini-1.5-flash" in warn_text
+    assert "404" in warn_text
+    assert secret_key not in warn_text
+    assert "..." in warn_text
+
+    # 3. Non-404 errors (401, 403, 400, timeout) MUST NOT trigger model fallback
+    def _make_no_fallback_client(spec: int | str, urls_out: list[str]):
+        class _NoFallbackClient:
+            def __init__(self, **_kwargs):
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def post(self, url: str, **_kwargs):
+                urls_out.append(url)
+                if spec == "timeout":
+                    raise httpx.ReadTimeout("timed out")
+                return _FallbackResponse(int(spec), text=f"bad status {spec} key={secret_key}")
+
+        return _NoFallbackClient
+
+    for err_spec in (401, 403, 400, "timeout"):
+        attempt_urls: list[str] = []
+        caplog.clear()
+        with caplog.at_level(logging.WARNING, logger="app.notation.omr_verification"):
+            err_report = verify_omr_with_gemini_vision(
+                xml,
+                source_files=[(img1, "image/png")],
+                settings=Settings(GEMINI_API_KEY=secret_key, GEMINI_VISION_MODEL="gemini-custom-model"),
+                http_client_factory=_make_no_fallback_client(err_spec, attempt_urls),
+            )
+
+        assert err_report.score_status == "ai_failed"
+        assert err_report.ai_verified is False
+        assert len(attempt_urls) == 1
+        assert "gemini-custom-model" in attempt_urls[0]
+        if err_spec == 400:
+            err_logs = "\n".join(rec.getMessage() for rec in caplog.records)
+            assert "400" in err_logs
+            assert "gemini-custom-model" in err_logs
+            assert secret_key not in err_logs

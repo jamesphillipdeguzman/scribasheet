@@ -357,7 +357,9 @@ describe("OMR Vision Measure Repair One-Click Flow, Validation Distinction, Fail
     renderStudio();
 
     const headerApplyBtn = await screen.findByTestId("omr-apply-header-btn");
+    expect(headerApplyBtn).toBeEnabled();
     expect(headerApplyBtn).toHaveTextContent("Apply AI Vision Fixes (4 measures)");
+    expect(screen.getByTestId("omr-repairable-measures")).toHaveTextContent("m.9, 13, 14, 15");
 
     // Expand findings to verify confirmed vs uncertain status badges
     fireEvent.click(screen.getByTestId("omr-match-badge"));
@@ -382,7 +384,8 @@ describe("OMR Vision Measure Repair One-Click Flow, Validation Distinction, Fail
       expect(screen.getByTestId("omr-match-badge")).toHaveTextContent("OMR Match: 96%");
       expect(screen.getByTestId("mock-sheet-xml")).toHaveTextContent('<measure number="9">');
       expect(screen.getByTestId("mock-sheet-viewer")).toHaveAttribute("data-note-count", "2");
-      expect(screen.getByTestId("omr-verification-notice")).toHaveTextContent("Applied 4 validated correction(s)");
+      expect(screen.getByTestId("omr-verification-notice")).toHaveTextContent("Applied 4 validated correction(s) (m.9, 13, 14, 15)");
+      expect(screen.getByTestId("omr-verification-notice")).toHaveTextContent("1 proposal(s) (m.5) left for manual review");
     });
 
     // Undo restores pre-repair score & MusicXML immediately
@@ -404,6 +407,62 @@ describe("OMR Vision Measure Repair One-Click Flow, Validation Distinction, Fail
       expect(screen.getByTestId("mock-sheet-xml")).toHaveTextContent('<measure number="9">');
       expect(screen.getByTestId("mock-sheet-viewer")).toHaveAttribute("data-note-count", "2");
     });
+  });
+
+  it("disables Apply AI Vision Fixes and shows clear feedback when no repairable measures are found", async () => {
+    const prelimReport: OmrVerificationReport = {
+      ...makeVerifiedReportWithProposals(),
+      omr_match_score: 90,
+      score_status: "preliminary",
+      ai_verified: false,
+      ai_confidence: null,
+      flagged_measures: [],
+      findings: [],
+    };
+    const cleanVerifiedReport: OmrVerificationReport = {
+      ...prelimReport,
+      omr_match_score: 97,
+      score_status: "verified",
+      ai_verified: true,
+      ai_confidence: 96,
+      findings: [],
+    };
+    vi.spyOn(api, "getScore").mockResolvedValue({
+      id: "score-1",
+      project_id: "proj-repair-ui",
+      version: 1,
+      score_json: makeScore(1, prelimReport),
+      musicxml: ORIG_XML,
+      updated_at: "2026-11-29T00:00:00Z",
+    });
+    vi.spyOn(api, "getOmrVerification").mockResolvedValue({
+      verification: prelimReport,
+      gemini_configured: true,
+      source_available: true,
+      source_message: null,
+      can_revert: false,
+      can_restore_previous: false,
+    });
+    vi.spyOn(api, "runOmrVisionVerify").mockResolvedValueOnce({
+      verification: cleanVerifiedReport,
+      gemini_configured: true,
+      source_available: true,
+      source_message: null,
+      can_revert: false,
+      can_restore_previous: false,
+    });
+
+    renderStudio();
+
+    const applyBtn = await screen.findByTestId("omr-apply-header-btn");
+    expect(applyBtn).toBeDisabled();
+    expect(screen.queryByTestId("omr-repairable-measures")).toBeNull();
+
+    fireEvent.click(screen.getByTestId("omr-ai-verify-btn"));
+    await waitFor(() => {
+      expect(screen.getByTestId("omr-verification-notice")).toHaveTextContent(/No repairable measures were found/i);
+    });
+    expect(screen.getByTestId("omr-apply-header-btn")).toBeDisabled();
   });
 
   it("does not update score or report completion when persistence fails", async () => {

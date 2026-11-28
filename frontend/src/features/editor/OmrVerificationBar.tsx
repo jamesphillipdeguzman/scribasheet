@@ -40,6 +40,30 @@ function getBadgeToneClasses(score: number): string {
   return "border-red-400/60 bg-red-50 text-red-900 dark:border-red-500/40 dark:bg-red-500/15 dark:text-red-200";
 }
 
+function formatMeasureList(measures: number[]): string {
+  const unique = Array.from(new Set(measures.filter((m) => Number.isFinite(m) && m > 0))).sort(
+    (a, b) => a - b,
+  );
+  if (unique.length === 0) return "";
+  const shown = unique.slice(0, 6).join(", ");
+  return unique.length > 6 ? `m.${shown} (+${unique.length - 6})` : `m.${shown}`;
+}
+
+function isActionableFinding(f: OmrFinding, appliedSet: Set<string>, dismissed?: Set<string>): boolean {
+  if (appliedSet.has(f.id) || dismissed?.has(f.id)) return false;
+  return (
+    Boolean(f.proposed_fix) &&
+    f.status !== "uncertain" &&
+    f.status !== "manual_review" &&
+    f.proposed_fix?.validated !== false
+  );
+}
+
+function isManualReviewAiFinding(f: OmrFinding, appliedSet: Set<string>, dismissed?: Set<string>): boolean {
+  if (f.source !== "ai_vision" || appliedSet.has(f.id) || dismissed?.has(f.id)) return false;
+  return f.status === "uncertain" || f.status === "manual_review" || f.proposed_fix?.validated === false;
+}
+
 export function OmrVerificationBar({
   projectId,
   initialReport = null,
@@ -128,20 +152,18 @@ export function OmrVerificationBar({
     );
   }, [dismissedIds, report]);
 
-  const actionableFindings = useMemo(
-    () =>
-      visibleFindings.filter(
-        (f) =>
-          Boolean(f.proposed_fix) &&
-          f.status !== "uncertain" &&
-          f.status !== "manual_review" &&
-          f.proposed_fix?.validated !== false,
-      ),
-    [visibleFindings],
-  );
+  const actionableFindings = useMemo(() => {
+    const appliedSet = new Set(report?.applied_finding_ids || []);
+    return visibleFindings.filter((f) => isActionableFinding(f, appliedSet, dismissedIds));
+  }, [dismissedIds, report?.applied_finding_ids, visibleFindings]);
 
   const actionableMeasureCount = useMemo(
     () => new Set(actionableFindings.map((f) => f.measure)).size,
+    [actionableFindings],
+  );
+
+  const actionableMeasuresLabel = useMemo(
+    () => formatMeasureList(actionableFindings.map((f) => f.measure)),
     [actionableFindings],
   );
 
@@ -153,15 +175,14 @@ export function OmrVerificationBar({
       const res = await api.runOmrVisionVerify(projectId, Boolean(report?.ai_verified));
       setStatusData(res);
       setExpanded(true);
-      const fixIds = (res.verification.findings || [])
-        .filter(
-          (f) =>
-            Boolean(f.proposed_fix) &&
-            f.status !== "uncertain" &&
-            f.status !== "manual_review" &&
-            f.proposed_fix?.validated !== false,
-        )
-        .map((f) => f.id);
+      const appliedSet = new Set(res.verification.applied_finding_ids || []);
+      const validFindings = (res.verification.findings || []).filter((f) =>
+        isActionableFinding(f, appliedSet),
+      );
+      const manualFindings = (res.verification.findings || []).filter((f) =>
+        isManualReviewAiFinding(f, appliedSet),
+      );
+      const fixIds = validFindings.map((f) => f.id);
       setSelectedFindingIds(new Set(fixIds));
       if (res.verification.score_status === "ai_unavailable" || res.verification.score_status === "ai_failed") {
         setActionError(
@@ -170,12 +191,26 @@ export function OmrVerificationBar({
         );
       } else if (res.verification.ai_verified) {
         const aiCount = res.verification.findings.filter((f) => f.source === "ai_vision").length;
-        const confirmedCount = fixIds.length;
-        setActionNotice(
-          confirmedCount > 0
-            ? `AI Vision verified ${aiCount} finding(s) with ${confirmedCount} validated repair proposal(s). Review before applying.`
-            : `AI Vision verified ${aiCount} finding(s).`,
-        );
+        const confirmedCount = validFindings.length;
+        const validLabel = formatMeasureList(validFindings.map((f) => f.measure));
+        const manualLabel = formatMeasureList(manualFindings.map((f) => f.measure));
+        if (confirmedCount > 0 && manualFindings.length > 0) {
+          setActionNotice(
+            `AI Vision verified ${aiCount} finding(s): ${confirmedCount} validated repair proposal(s) (${validLabel}); ${manualFindings.length} flagged for manual review (${manualLabel}).`,
+          );
+        } else if (confirmedCount > 0) {
+          setActionNotice(
+            `AI Vision verified ${aiCount} finding(s) with ${confirmedCount} validated repair proposal(s) (${validLabel}). Review before applying.`,
+          );
+        } else if (manualFindings.length > 0) {
+          setActionNotice(
+            `AI Vision verified ${aiCount} finding(s), but no repairable measures passed validation (${manualFindings.length} require manual review: ${manualLabel}).`,
+          );
+        } else {
+          setActionNotice(
+            `AI Vision verified ${aiCount} finding(s). No repairable measures were found.`,
+          );
+        }
       }
     } catch (err) {
       setActionError(err instanceof Error ? err.message : "Failed to run AI Vision verification.");
@@ -194,6 +229,7 @@ export function OmrVerificationBar({
         : actionableFindings.map((f) => f.id))
     ).filter((id) => actionableIdSet.has(id));
     if (ids.length === 0 || isApplyingRef.current) return;
+    const measureByFindingId = new Map(actionableFindings.map((f) => [f.id, f.measure]));
     isApplyingRef.current = true;
     setActionError(null);
     setActionNotice(null);
@@ -218,20 +254,25 @@ export function OmrVerificationBar({
       );
       const nextApplied = new Set(res.verification.applied_finding_ids || []);
       const remainingFixIds = (res.verification.findings || [])
-        .filter(
-          (f) =>
-            !nextApplied.has(f.id) &&
-            !dismissedIds.has(f.id) &&
-            Boolean(f.proposed_fix) &&
-            f.status !== "uncertain" &&
-            f.status !== "manual_review" &&
-            f.proposed_fix?.validated !== false,
-        )
+        .filter((f) => isActionableFinding(f, nextApplied, dismissedIds))
         .map((f) => f.id);
       setSelectedFindingIds(new Set(remainingFixIds));
+      const appliedMeasuresLabel = formatMeasureList(
+        res.applied_ids
+          .map((id) => measureByFindingId.get(id))
+          .filter((m): m is number => typeof m === "number"),
+      );
+      const remainingManual = (res.verification.findings || []).filter((f) =>
+        isManualReviewAiFinding(f, nextApplied, dismissedIds),
+      );
+      const remainingManualLabel = formatMeasureList(remainingManual.map((f) => f.measure));
       setActionNotice(
-        `Applied ${res.applied_ids.length} validated correction(s) to the canonical score (OMR Match: ${res.verification.omr_match_score}%).${
+        `Applied ${res.applied_ids.length} validated correction(s)${appliedMeasuresLabel ? ` (${appliedMeasuresLabel})` : ""} to the canonical score (OMR Match: ${res.verification.omr_match_score}%).${
           res.skipped_ids.length > 0 ? ` (${res.skipped_ids.length} skipped safely.)` : ""
+        }${
+          remainingManual.length > 0
+            ? ` ${remainingManual.length} proposal(s) (${remainingManualLabel}) left for manual review.`
+            : ""
         }`,
       );
     } catch (err) {
@@ -365,18 +406,37 @@ export function OmrVerificationBar({
             {aiVerified ? "AI Vision Repair" : "AI Vision Verify"}
           </button>
 
-          {actionableFindings.length > 0 && (
-            <button
-              type="button"
-              data-testid="omr-apply-header-btn"
-              disabled={isApplying || isVerifying || isJobRunning}
-              onClick={() => void handleApplySelected()}
-              title="Apply validated AI Vision measure fixes and save to storage"
-              className="inline-flex h-7 items-center gap-1 rounded-md border border-emerald-500 bg-emerald-600 px-2.5 text-[11px] font-semibold text-white hover:bg-emerald-700 disabled:opacity-50"
+          <button
+            type="button"
+            data-testid="omr-apply-header-btn"
+            disabled={actionableFindings.length === 0 || isApplying || isVerifying || isJobRunning}
+            onClick={() => void handleApplySelected()}
+            title={
+              actionableFindings.length > 0
+                ? `Apply validated AI Vision measure repairs (${actionableMeasuresLabel}) and save to storage`
+                : aiVerified
+                  ? "No validated AI Vision measure repairs are available."
+                  : "Run AI Vision Verify to generate validated measure repairs."
+            }
+            className={`inline-flex h-7 items-center gap-1 rounded-md border px-2.5 text-[11px] font-semibold disabled:opacity-50 ${
+              actionableFindings.length > 0
+                ? "border-emerald-500 bg-emerald-600 text-white hover:bg-emerald-700"
+                : "border-stone-300 bg-white text-stone-700 dark:border-[#27273A] dark:bg-[#181825] dark:text-[#A1A1AA]"
+            }`}
+          >
+            {isApplying ? <Loader2 className="h-3 w-3 animate-spin" /> : <CheckCircle2 className="h-3 w-3" />}
+            {actionableFindings.length > 0
+              ? `Apply AI Vision Fixes (${actionableMeasureCount} ${actionableMeasureCount === 1 ? "measure" : "measures"})`
+              : "Apply AI Vision Fixes"}
+          </button>
+          {actionableMeasuresLabel && (
+            <span
+              data-testid="omr-repairable-measures"
+              className="rounded border border-emerald-300/70 bg-emerald-50 px-1.5 py-0.5 font-mono text-[10px] font-medium text-emerald-900 dark:border-emerald-500/40 dark:bg-emerald-500/15 dark:text-emerald-200"
+              title={`Repairable measures: ${actionableMeasuresLabel}`}
             >
-              {isApplying ? <Loader2 className="h-3 w-3 animate-spin" /> : <CheckCircle2 className="h-3 w-3" />}
-              Apply AI Vision Fixes ({actionableMeasureCount} {actionableMeasureCount === 1 ? "measure" : "measures"})
-            </button>
+              {actionableMeasuresLabel}
+            </span>
           )}
         </div>
       </div>

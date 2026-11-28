@@ -561,6 +561,55 @@ def test_ai_vision_verify_and_apply_repairs_end_to_end_with_r2_undo_preservation
             )
             assert repeat_res.flagged_measures == []
             assert repeat_res.ai_confidence == 98.0
+
+            # Duplicate apply of already-applied finding IDs is blocked (400)
+            dup_res = client.post(
+                f"/api/v1/projects/{project.id}/score/omr-apply-fixes",
+                json={"finding_ids": confirmed_ids},
+                headers=headers,
+            )
+            assert dup_res.status_code == 400
+
+            # Modifying stored MusicXML after verification makes report stale -> rejected with 409 Conflict
+            from app.notation.omr_verification import _build_flagged_measure_context
+
+            ctx = _build_flagged_measure_context(xml, [9, 13, 14, 15], 1, 16)
+            assert "Adjacent m.8:" in ctx
+            assert "Adjacent m.10:" in ctx
+            assert "voices=" in ctx
+
+            # Seed an unapplied finding while mutating stored MusicXML to simulate concurrent edit
+            db_session.expire_all()
+            row_after = db_session.query(ProjectScore).filter(ProjectScore.project_id == project.id).first()
+            stale_analysis = dict((row_after.score_json or {}).get("analysis") or {})
+            stale_ver = dict(stale_analysis["omr_verification"])
+            stale_ver["content_hash"] = "outdated-hash-from-earlier-score"
+            stale_ver["findings"] = [
+                {
+                    "id": "stale-fix-1",
+                    "source": "ai_vision",
+                    "page": 1,
+                    "measure": 1,
+                    "part_id": "P1",
+                    "category": "accidental",
+                    "severity": "medium",
+                    "description": "Stale accidental",
+                    "confidence": 95,
+                    "status": "confirmed",
+                    "proposed_fix": {"action": "set_accidental", "part_id": "P1", "measure": 1, "note_index": 0, "alter": 1},
+                }
+            ]
+            stale_analysis["omr_verification"] = stale_ver
+            row_after.score_json = {**(row_after.score_json or {}), "analysis": stale_analysis}
+            db_session.commit()
+
+            stale_res = client.post(
+                f"/api/v1/projects/{project.id}/score/omr-apply-fixes",
+                json={"finding_ids": ["stale-fix-1"]},
+                headers=headers,
+            )
+            assert stale_res.status_code == 409
+            assert "changed since AI Vision verification" in stale_res.json()["detail"]
     finally:
         for var, val in (
             ("STORAGE_BACKEND", prev_backend),

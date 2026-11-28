@@ -1024,10 +1024,27 @@ def apply_omr_verification_fixes(
             )
 
         report = OmrVerificationReport.model_validate(stored_raw)
+        current_hashes = {compute_musicxml_hash(musicxml_str)}
+        if score_row.musicxml_path and storage_service.exists(score_row.musicxml_path):
+            raw_storage_bytes = storage_service.read_bytes(score_row.musicxml_path)
+            if raw_storage_bytes and raw_storage_bytes[:2] != b"PK":
+                current_hashes.add(
+                    compute_musicxml_hash(raw_storage_bytes.decode("utf-8-sig", errors="replace"))
+                )
+        if report.content_hash and report.content_hash not in current_hashes:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="The score has changed since AI Vision verification ran. Re-run AI Vision Verify before applying repairs.",
+            )
+
+        already_applied = set(analysis.get("omr_applied_finding_ids") or [])
         findings_by_id = {
             f.id: f
             for f in report.findings
-            if f.proposed_fix is not None and f.status == "confirmed" and f.proposed_fix.validated
+            if f.id not in already_applied
+            and f.proposed_fix is not None
+            and f.status == "confirmed"
+            and f.proposed_fix.validated
         }
         selected_fixes: list[tuple[str, OmrProposedFix]] = []
         for fid in payload.finding_ids:
@@ -1038,7 +1055,7 @@ def apply_omr_verification_fixes(
         if not selected_fixes:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
-                detail="None of the selected findings include a validated MusicXML correction.",
+                detail="None of the selected findings include an unapplied validated MusicXML correction.",
             )
 
         backup_key = analysis.get("omr_original_musicxml_path")
