@@ -1936,3 +1936,35 @@ def test_gemini_verification_jpeg_derivative_original_preservation_and_highres_f
     assert len(report.findings) == 1
     assert report.findings[0].status == "confirmed"
     assert report.findings[0].proposed_fix is not None
+
+
+def test_gemini_config_exports_and_startup_imports():
+    import importlib
+
+    config = importlib.import_module("app.core.config")
+    omr_verification = importlib.import_module("app.notation.omr_verification")
+    main_mod = importlib.import_module("app.main")
+    worker_agent = importlib.import_module("app.worker_agent")
+    worker_controller = importlib.import_module("app.worker_controller")
+
+    assert config.DEFAULT_GEMINI_VISION_MODEL == "gemini-3.8-flash"
+    assert config.DEFAULT_GEMINI_THINKING_LEVEL == "LOW"
+    assert config.SUPPORTED_GEMINI_3_THINKING_LEVELS == ("LOW", "MEDIUM", "HIGH")
+    assert config.DEFAULT_GEMINI_25_THINKING_BUDGET == 1024
+    assert config.DEFAULT_GEMINI_CONNECT_TIMEOUT_SECONDS == 10.0
+    assert config.DEFAULT_GEMINI_READ_TIMEOUT_SECONDS == 90.0
+    assert config.DEFAULT_GEMINI_WRITE_TIMEOUT_SECONDS == 30.0
+    assert config.DEFAULT_GEMINI_POOL_TIMEOUT_SECONDS == 10.0
+
+    fields = config.Settings.model_fields
+    assert fields["GEMINI_VISION_MODEL"].default == config.DEFAULT_GEMINI_VISION_MODEL
+    assert fields["GEMINI_THINKING_LEVEL"].default == config.DEFAULT_GEMINI_THINKING_LEVEL
+    assert fields["GEMINI_25_THINKING_BUDGET"].default == config.DEFAULT_GEMINI_25_THINKING_BUDGET
+    assert fields["GEMINI_API_TIMEOUT_SECONDS"].default == config.DEFAULT_GEMINI_READ_TIMEOUT_SECONDS
+    assert fields["GEMINI_MAX_RETRIES"].default == 2
+    assert fields["GEMINI_RETRY_MAX_WAIT_SECONDS"].default == 15.0
+    assert fields["GEMINI_RETRY_JITTER_MAX_SECONDS"].default == 0.5
+
+    assert worker_agent._omr_verification is omr_verification
+    assert hasattr(main_mod, "app")
+    assert hasattr(worker_controller, "main") or worker_controller is not None

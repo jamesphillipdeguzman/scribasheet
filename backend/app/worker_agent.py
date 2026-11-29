@@ -37,6 +37,7 @@ from app.audio.separator import (
     separate_audio_stems,
 )
 from app.core.config import get_settings
+from app.notation import omr_verification as _omr_verification  # noqa: F401
 from app.notation.analyzer import (
     detect_chords,
     estimate_key_signature,

@@ -2936,11 +2936,11 @@ def verify_omr_with_gemini_vision(
 
     session_state = _GeminiSessionState(active_model=_normalize_gemini_model_name(cfg.GEMINI_VISION_MODEL))
     retry_policy = _GeminiRetryPolicy(
-        thinking_level=normalize_gemini_thinking_level(getattr(cfg, "GEMINI_THINKING_LEVEL", DEFAULT_GEMINI_THINKING_LEVEL)),
-        thinking_budget=int(getattr(cfg, "GEMINI_25_THINKING_BUDGET", DEFAULT_GEMINI_25_THINKING_BUDGET)),
-        max_retries=max(0, int(getattr(cfg, "GEMINI_MAX_RETRIES", 2))),
-        max_wait_seconds=max(0.0, float(getattr(cfg, "GEMINI_RETRY_MAX_WAIT_SECONDS", 15.0))),
-        jitter_max_seconds=max(0.0, float(getattr(cfg, "GEMINI_RETRY_JITTER_MAX_SECONDS", 0.5))),
+        thinking_level=normalize_gemini_thinking_level(cfg.GEMINI_THINKING_LEVEL),
+        thinking_budget=int(cfg.GEMINI_25_THINKING_BUDGET),
+        max_retries=max(0, int(cfg.GEMINI_MAX_RETRIES)),
+        max_wait_seconds=max(0.0, float(cfg.GEMINI_RETRY_MAX_WAIT_SECONDS)),
+        jitter_max_seconds=max(0.0, float(cfg.GEMINI_RETRY_JITTER_MAX_SECONDS)),
         sleep_fn=sleep_fn or time.sleep,
         jitter_fn=jitter_fn or random.uniform,
     )
