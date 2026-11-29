@@ -580,6 +580,8 @@ def test_gemini_vision_rejects_partial_page_failure_and_redacts_timeout_errors(t
         source_files=[(pdf_path, "application/pdf")],
         settings=Settings(GEMINI_API_KEY="test-key-secret-value"),
         http_client_factory=_TimeoutClient,
+        sleep_fn=lambda _: None,
+        jitter_fn=lambda _a, _b: 0.0,
     )
     assert timeout_report.score_status == "ai_failed"
     assert timeout_report.ai_verified is False
@@ -798,7 +800,7 @@ def test_image_based_verification_still_works_and_api_persists_pdf_confidence(cl
 
         def post(self, *_args, **kwargs):
             parts = kwargs["json"]["contents"][0]["parts"]
-            assert parts[1]["inlineData"]["mimeType"] == "image/png"
+            assert parts[1]["inlineData"]["mimeType"] == "image/jpeg"
 
             class _Resp:
                 status_code = 200
@@ -1116,7 +1118,11 @@ def test_gemini_dynamic_list_models_discovery_recovery_and_diagnostics(tmp_path:
     retry_body = post_calls[1][2]
     assert retry_body["contents"][0]["parts"][0]["text"] == primary_body["contents"][0]["parts"][0]["text"]
     assert retry_body["contents"][0]["parts"][1]["inlineData"] == primary_body["contents"][0]["parts"][1]["inlineData"]
-    assert retry_body["generationConfig"] == primary_body["generationConfig"]
+    assert retry_body["generationConfig"] == {
+        "temperature": 0.1,
+        "responseMimeType": "application/json",
+        "thinkingConfig": {"thinkingBudget": 1024},
+    }
 
     warn_logs = "\n".join(rec.getMessage() for rec in caplog.records)
     assert "generateContent" in warn_logs
@@ -1276,7 +1282,7 @@ def test_gemini_dynamic_list_models_discovery_recovery_and_diagnostics(tmp_path:
 
         return _NoDiscoveryClient
 
-    for err_spec in (401, 403, 429, 400, "timeout"):
+    for err_spec in (401, 403, 429, 400):
         gets: list[str] = []
         posts: list[str] = []
         caplog.clear()
@@ -1292,7 +1298,7 @@ def test_gemini_dynamic_list_models_discovery_recovery_and_diagnostics(tmp_path:
 
         assert err_report.score_status == "ai_failed"
         assert gets == []
-        # Permanent/client/timeout errors do 1 attempt; 429 respects bounded retries without ListModels cycling
+        # Permanent/client errors do 1 attempt; 429 respects bounded retries without ListModels cycling
         assert len(posts) == (3 if err_spec == 429 else 1)
         if err_spec == 400:
             err_logs = "\n".join(rec.getMessage() for rec in caplog.records)
@@ -1376,7 +1382,7 @@ def test_gemini_3_generation_config_compatibility(tmp_path: Path):
     assert captured_urls == ["https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash:generateContent"]
     sent_gen_cfg = captured_bodies[0]["generationConfig"]
     assert sent_gen_cfg == {"responseMimeType": "application/json", "thinkingConfig": {"thinkingLevel": "HIGH"}}
-    assert captured_bodies[0]["contents"][0]["parts"][1]["inlineData"]["mimeType"] == "image/png"
+    assert captured_bodies[0]["contents"][0]["parts"][1]["inlineData"]["mimeType"] == "image/jpeg"
 
 
 def test_gemini_transient_retries_backoff_retry_after_and_cross_model_fallback(tmp_path: Path):
@@ -1493,8 +1499,15 @@ def test_gemini_transient_retries_backoff_retry_after_and_cross_model_fallback(t
     assert waits_2 == [1.5, 3.5]
     # Contents preserved identically across retries and model switches; generationConfig adapted for 2.5
     assert posts_2[0][1]["contents"] == posts_2[-1][1]["contents"]
-    assert "thinkingConfig" in posts_2[0][1]["generationConfig"]
-    assert "thinkingConfig" not in posts_2[-1][1]["generationConfig"]
+    assert posts_2[0][1]["generationConfig"] == {
+        "responseMimeType": "application/json",
+        "thinkingConfig": {"thinkingLevel": "LOW"},
+    }
+    assert posts_2[-1][1]["generationConfig"] == {
+        "temperature": 0.1,
+        "responseMimeType": "application/json",
+        "thinkingConfig": {"thinkingBudget": 1024},
+    }
 
     # 3. 500/502/504 bounded retries + exhausted fallback produces concise actionable error
     def _make_all_fail_transient_client(code: int, urls_out: list[str]):
@@ -1576,3 +1589,350 @@ def test_gemini_transient_retries_backoff_retry_after_and_cross_model_fallback(t
     assert waits_429 == [9.0, 12.0]  # Retry-After honored & capped at max_wait_seconds
     assert "429" in (rep_429.ai_error or "")
     assert "fallback=not attempted" in (rep_429.ai_error or "")
+
+
+def test_gemini_httpx_timeout_config_and_timeout_retry_fallback(tmp_path: Path):
+    import httpx
+
+    from app.notation.omr_verification import build_gemini_http_timeout
+
+    # 1. Default explicit httpx.Timeout configuration
+    timeout_cfg = build_gemini_http_timeout(Settings())
+    assert isinstance(timeout_cfg, httpx.Timeout)
+    assert timeout_cfg.connect == 10.0
+    assert timeout_cfg.read == 90.0
+    assert timeout_cfg.write == 30.0
+    assert timeout_cfg.pool == 10.0
+
+    img = tmp_path / "score.png"
+    Image.new("RGB", (300, 400), color="white").save(img, format="PNG")
+    xml = _sample_musicxml(
+        """
+    <measure number="1">
+      <attributes><divisions>4</divisions><time><beats>4</beats><beat-type>4</beat-type></time><clef><sign>G</sign><line>2</line></clef></attributes>
+      <note><pitch><step>C</step><octave>4</octave></pitch><duration>16</duration><type>whole</type></note>
+    </measure>
+    """
+    )
+
+    # 2. ReadTimeout x2 -> 200 recovers on primary without duplicate findings, passing explicit httpx.Timeout
+    seen_timeouts: list[httpx.Timeout] = []
+    waits_rt: list[float] = []
+    attempts_rt = 0
+
+    class _ReadTimeoutRecoverClient:
+        def __init__(self, **kwargs):
+            seen_timeouts.append(kwargs["timeout"])
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def post(self, url: str, **_kwargs):
+            nonlocal attempts_rt
+            attempts_rt += 1
+            if attempts_rt <= 2:
+                raise httpx.ReadTimeout("The read operation timed out")
+
+            class _Ok:
+                status_code = 200
+
+                def json(self):
+                    return {
+                        "candidates": [
+                            {
+                                "content": {
+                                    "parts": [
+                                        {
+                                            "text": json.dumps(
+                                                {
+                                                    "page_confidence": 95,
+                                                    "findings": [
+                                                        {
+                                                            "measure": 1,
+                                                            "part_id": "P1",
+                                                            "category": "accidental",
+                                                            "severity": "medium",
+                                                            "description": "Sharp missing on C4",
+                                                            "confidence": 95,
+                                                            "proposed_fix": {
+                                                                "action": "set_accidental",
+                                                                "part_id": "P1",
+                                                                "measure": 1,
+                                                                "note_index": 0,
+                                                                "alter": 1,
+                                                            },
+                                                        }
+                                                    ],
+                                                }
+                                            )
+                                        }
+                                    ]
+                                }
+                            }
+                        ]
+                    }
+
+            return _Ok()
+
+    rep_rt = verify_omr_with_gemini_vision(
+        xml,
+        source_files=[(img, "image/png")],
+        settings=Settings(GEMINI_API_KEY="key-rt"),
+        http_client_factory=_ReadTimeoutRecoverClient,
+        sleep_fn=waits_rt.append,
+        jitter_fn=lambda _a, _b: 0.0,
+    )
+    assert rep_rt.ai_verified is True
+    assert rep_rt.model_used == "gemini-3.8-flash"
+    assert attempts_rt == 3
+    assert waits_rt == [1.5, 3.5]
+    assert len(rep_rt.findings) == 1
+    assert isinstance(seen_timeouts[0], httpx.Timeout)
+    assert seen_timeouts[0].read == 90.0
+    assert seen_timeouts[0].connect == 10.0
+    assert seen_timeouts[0].write == 30.0
+    assert seen_timeouts[0].pool == 10.0
+
+    # 3. ConnectTimeout exhausting primary -> ListModels -> recovers on gemini-2.5-flash with thinkingBudget=1024
+    fb_posts: list[tuple[str, dict]] = []
+
+    class _TimeoutFallbackClient:
+        def __init__(self, **_kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def get(self, *_args, **_kwargs):
+            class _ListOk:
+                status_code = 200
+
+                def json(self):
+                    return {
+                        "models": [
+                            {"name": "models/gemini-2.5-flash", "supportedGenerationMethods": ["generateContent"]},
+                        ]
+                    }
+
+            return _ListOk()
+
+        def post(self, url: str, headers=None, json=None):
+            fb_posts.append((url, dict(json or {})))
+            if "gemini-3.8-flash" in url:
+                raise httpx.ConnectTimeout("The connect operation timed out")
+
+            class _Ok2:
+                status_code = 200
+
+                def json(self):
+                    return {"candidates": [{"content": {"parts": [{"text": '{"page_confidence": 91, "findings": []}'}]}}]}
+
+            return _Ok2()
+
+    rep_fb = verify_omr_with_gemini_vision(
+        xml,
+        source_files=[(img, "image/png")],
+        settings=Settings(GEMINI_API_KEY="key-ct"),
+        http_client_factory=_TimeoutFallbackClient,
+        sleep_fn=lambda _: None,
+        jitter_fn=lambda _a, _b: 0.0,
+    )
+    assert rep_fb.ai_verified is True
+    assert rep_fb.model_used == "gemini-2.5-flash"
+    assert len(fb_posts) == 4  # 3 timeouts on primary + 1 success on fallback
+    assert fb_posts[-1][1]["generationConfig"]["thinkingConfig"] == {"thinkingBudget": 1024}
+
+
+def test_gemini_25_thinking_budget_and_rejection_recovery(tmp_path: Path):
+    from app.notation.omr_verification import build_gemini_generation_config
+
+    cfg_25_flash = build_gemini_generation_config("gemini-2.5-flash", thinking_budget=1024)
+    assert cfg_25_flash == {
+        "temperature": 0.1,
+        "responseMimeType": "application/json",
+        "thinkingConfig": {"thinkingBudget": 1024},
+    }
+    cfg_25_pro = build_gemini_generation_config("gemini-2.5-pro", thinking_budget=1024)
+    assert cfg_25_pro["thinkingConfig"] == {"thinkingBudget": 1024}
+
+    # Older models do NOT receive thinkingConfig blindly
+    assert build_gemini_generation_config("gemini-2.0-flash") == {
+        "temperature": 0.1,
+        "responseMimeType": "application/json",
+    }
+    assert build_gemini_generation_config("gemini-1.5-pro") == {
+        "temperature": 0.1,
+        "responseMimeType": "application/json",
+    }
+
+    # If a model explicitly rejects thinkingConfig (HTTP 400), retry once WITHOUT repeating the invalid payload
+    img = tmp_path / "s.png"
+    Image.new("RGB", (200, 300), color="white").save(img, format="PNG")
+    xml = _sample_musicxml(
+        """
+    <measure number="1">
+      <attributes><divisions>4</divisions><time><beats>4</beats><beat-type>4</beat-type></time><clef><sign>G</sign><line>2</line></clef></attributes>
+      <note><pitch><step>G</step><octave>4</octave></pitch><duration>16</duration><type>whole</type></note>
+    </measure>
+    """
+    )
+
+    seen_gen_cfgs: list[dict] = []
+
+    class _ThinkingRejectRecoverClient:
+        def __init__(self, **_kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def post(self, url: str, headers=None, json=None):
+            gen_cfg = dict((json or {}).get("generationConfig") or {})
+            seen_gen_cfgs.append(gen_cfg)
+            if "thinkingConfig" in gen_cfg:
+                class _Bad400:
+                    status_code = 400
+                    text = ""
+
+                    def json(self):
+                        return {"error": {"message": "Unknown name \"thinkingBudget\" at 'generation_config.thinking_config'"}}
+
+                return _Bad400()
+
+            class _Ok200:
+                status_code = 200
+
+                def json(self):
+                    return {"candidates": [{"content": {"parts": [{"text": '{"page_confidence": 92, "findings": []}'}]}}]}
+
+            return _Ok200()
+
+    rep = verify_omr_with_gemini_vision(
+        xml,
+        source_files=[(img, "image/png")],
+        settings=Settings(GEMINI_API_KEY="key-tb", GEMINI_VISION_MODEL="gemini-2.5-flash"),
+        http_client_factory=_ThinkingRejectRecoverClient,
+    )
+    assert rep.ai_verified is True
+    assert len(seen_gen_cfgs) == 2
+    assert "thinkingConfig" in seen_gen_cfgs[0]
+    assert "thinkingConfig" not in seen_gen_cfgs[1]
+
+
+def test_gemini_verification_jpeg_derivative_original_preservation_and_highres_fallback(tmp_path: Path):
+    import base64
+    import io
+
+    # High-res 3000x2000 uploaded PNG must remain bit-for-bit untouched while sending 1600px JPEG q=88 -> 2400px fallback
+    orig_img = tmp_path / "sheet_hires.png"
+    Image.new("RGBA", (3000, 2000), color=(255, 255, 255, 255)).save(orig_img, format="PNG")
+    orig_bytes = orig_img.read_bytes()
+
+    xml = _sample_musicxml(
+        """
+    <measure number="1">
+      <attributes><divisions>4</divisions><time><beats>4</beats><beat-type>4</beat-type></time><clef><sign>G</sign><line>2</line></clef></attributes>
+      <note><pitch><step>F</step><octave>4</octave></pitch><duration>16</duration><type>whole</type></note>
+    </measure>
+    """
+    )
+
+    received_images: list[tuple[str, tuple[int, int], bytes]] = []
+
+    class _HighResFallbackClient:
+        def __init__(self, **_kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def post(self, url: str, **_kwargs):
+            req_body = _kwargs["json"]
+            inline = req_body["contents"][0]["parts"][1]["inlineData"]
+            raw = base64.b64decode(inline["data"])
+            with Image.open(io.BytesIO(raw)) as sent_im:
+                dims = sent_im.size
+                fmt = sent_im.format
+            assert fmt == "JPEG"
+            assert raw[:2] == b"\xff\xd8"
+            received_images.append((inline["mimeType"], dims, raw))
+
+            call_idx = len(received_images)
+
+            class _Resp:
+                status_code = 200
+
+                def json(self):
+                    if call_idx == 1:
+                        payload = {
+                            "page_confidence": 58,
+                            "findings": [
+                                {
+                                    "measure": 1,
+                                    "part_id": "P1",
+                                    "category": "accidental",
+                                    "severity": "medium",
+                                    "uncertain": True,
+                                    "description": "Accidental blurry at 1600px derivative.",
+                                    "confidence": 58,
+                                    "proposed_fix": None,
+                                }
+                            ],
+                        }
+                    else:
+                        payload = {
+                            "page_confidence": 96,
+                            "findings": [
+                                {
+                                    "measure": 1,
+                                    "part_id": "P1",
+                                    "category": "accidental",
+                                    "severity": "medium",
+                                    "uncertain": False,
+                                    "description": "F4 should be F#4.",
+                                    "confidence": 96,
+                                    "proposed_fix": {
+                                        "action": "set_accidental",
+                                        "part_id": "P1",
+                                        "measure": 1,
+                                        "note_index": 0,
+                                        "alter": 1,
+                                    },
+                                }
+                            ],
+                        }
+                    return {"candidates": [{"content": {"parts": [{"text": json.dumps(payload)}]}}]}
+
+            return _Resp()
+
+    report = verify_omr_with_gemini_vision(
+        xml,
+        source_files=[(orig_img, "image/png")],
+        settings=Settings(GEMINI_API_KEY="key-img"),
+        http_client_factory=_HighResFallbackClient,
+    )
+
+    # Original file is completely untouched
+    assert orig_img.read_bytes() == orig_bytes
+    assert len(received_images) == 2
+    assert received_images[0][0] == "image/jpeg"
+    assert received_images[0][1] == (1600, 1067)
+    assert received_images[1][0] == "image/jpeg"
+    assert received_images[1][1] == (2400, 1600)
+    assert report.ai_verified is True
+    assert report.ai_confidence == 96.0
+    assert len(report.findings) == 1
+    assert report.findings[0].status == "confirmed"
+    assert report.findings[0].proposed_fix is not None

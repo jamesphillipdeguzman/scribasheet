@@ -571,7 +571,7 @@ export const api = {
       },
       true,
       BASE_RETRY_DELAY_MS,
-      90_000,
+      180_000,
     ),
   applyOmrFixes: (projectId: string, findingIds: string[]) =>
     request<OmrApplyFixesResponse>(`/projects/${projectId}/score/omr-apply-fixes`, {

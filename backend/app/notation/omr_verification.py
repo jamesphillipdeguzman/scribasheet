@@ -27,8 +27,13 @@ from PIL import Image
 from pydantic import BaseModel, Field, ValidationError
 
 from app.core.config import (
+    DEFAULT_GEMINI_25_THINKING_BUDGET,
+    DEFAULT_GEMINI_CONNECT_TIMEOUT_SECONDS,
+    DEFAULT_GEMINI_POOL_TIMEOUT_SECONDS,
+    DEFAULT_GEMINI_READ_TIMEOUT_SECONDS,
     DEFAULT_GEMINI_THINKING_LEVEL,
     DEFAULT_GEMINI_VISION_MODEL,
+    DEFAULT_GEMINI_WRITE_TIMEOUT_SECONDS,
     GEMINI_VISION_PREFERRED_MODELS,
     SUPPORTED_GEMINI_3_THINKING_LEVELS,
     Settings,
@@ -52,7 +57,12 @@ SCORING_FORMULA_NOTE = (
     "0.60 * AiVisionConfidence), reduced by unresolved high/medium visual discrepancy penalties."
 )
 PDF_VERIFICATION_RENDER_DPI = 200
-MAX_VERIFICATION_IMAGE_SIDE = 2400
+MAX_VERIFICATION_IMAGE_SIDE = 1600
+HIGH_RES_VERIFICATION_IMAGE_SIDE = 2400
+VERIFICATION_IMAGE_JPEG_QUALITY = 88
+HIGH_RES_VERIFICATION_JPEG_QUALITY = 92
+VERIFICATION_IMAGE_MIME_TYPE = "image/jpeg"
+HIGH_RES_CONFIDENCE_THRESHOLD = 65.0
 MAX_DIRECT_PDF_BYTES = 14 * 1024 * 1024
 MAX_DIRECT_PDF_PAGES = 100
 GEMINI_LIST_MODELS_URL = "https://generativelanguage.googleapis.com/v1beta/models"
@@ -60,6 +70,18 @@ MAX_LIST_MODELS_PAGES = 10
 TRANSIENT_GEMINI_STATUS_CODES = frozenset({429, 500, 502, 503, 504})
 DEFAULT_GEMINI_RETRY_BACKOFF_SECONDS: tuple[float, ...] = (1.5, 3.5)
 MAX_FALLBACK_CANDIDATE_MODELS = 3
+
+
+def build_gemini_http_timeout(settings: Settings | None = None) -> httpx.Timeout:
+    """Build explicit HTTPX connect/read/write/pool timeouts for Gemini Vision requests."""
+    raw_read = settings.GEMINI_API_TIMEOUT_SECONDS if settings is not None else None
+    read_sec = float(raw_read if raw_read is not None and raw_read > 0 else DEFAULT_GEMINI_READ_TIMEOUT_SECONDS)
+    return httpx.Timeout(
+        connect=DEFAULT_GEMINI_CONNECT_TIMEOUT_SECONDS,
+        read=read_sec,
+        write=DEFAULT_GEMINI_WRITE_TIMEOUT_SECONDS,
+        pool=DEFAULT_GEMINI_POOL_TIMEOUT_SECONDS,
+    )
 
 
 _NOTE_TYPE_QUARTERS: dict[str, float] = {
@@ -917,9 +939,37 @@ def _log_gemini_http_diagnostic(
     return msg
 
 
-def _normalize_image_file(src_path: Path, out_img: Path, *, max_side: int) -> Path:
+@dataclass
+class _PreparedVerificationPage:
+    """Verification-only derivative page paired with its untouched high-resolution source."""
+
+    page_num: int
+    derivative_path: Path
+    source_path: Path
+    mime_type: str = VERIFICATION_IMAGE_MIME_TYPE
+    was_downscaled: bool = False
+    encoded_b64: str | None = None
+
+
+def _normalize_image_file(
+    src_path: Path,
+    out_img: Path,
+    *,
+    max_side: int = MAX_VERIFICATION_IMAGE_SIDE,
+    quality: int = VERIFICATION_IMAGE_JPEG_QUALITY,
+) -> tuple[Path, bool]:
+    """Create a verification-only JPEG derivative, preserving the original file unchanged."""
+    was_downscaled = False
     with Image.open(src_path) as im:
-        rgb = im.convert("RGB")
+        has_alpha = im.mode in ("RGBA", "LA") or (im.mode == "P" and "transparency" in im.info)
+        if has_alpha:
+            rgba = im.convert("RGBA")
+            bg = Image.new("RGB", rgba.size, (255, 255, 255))
+            bg.paste(rgba, mask=rgba.split()[-1])
+            rgba.close()
+            rgb = bg
+        else:
+            rgb = im.convert("RGB")
         try:
             if max(rgb.size) > max_side:
                 scale = max_side / float(max(rgb.size))
@@ -929,21 +979,38 @@ def _normalize_image_file(src_path: Path, out_img: Path, *, max_side: int) -> Pa
                 )
                 rgb.close()
                 rgb = resized
-            rgb.save(out_img, format="PNG", optimize=True)
+                was_downscaled = True
+            rgb.save(
+                out_img,
+                format="JPEG",
+                quality=quality,
+                optimize=True,
+                subsampling=0,
+            )
         finally:
             rgb.close()
-    return out_img
+    return out_img, was_downscaled
 
 
 def _prepare_source_page_images(
     source_files: list[tuple[Path, str]],
     work_dir: Path,
-) -> list[tuple[int, Path]]:
-    """Render PDFs / normalize source images into ordered PNG page files inside ``work_dir``."""
+) -> list[_PreparedVerificationPage]:
+    """Render PDFs / normalize source images into verification JPEG derivatives inside ``work_dir``."""
     from app.notation.omr import render_pdf_pages_to_images
 
-    ordered_pages: list[tuple[int, Path]] = []
+    ordered_pages: list[_PreparedVerificationPage] = []
+    derivative_cache: dict[tuple[Path, int, int], tuple[Path, bool]] = {}
     page_cursor = 1
+
+    def _build_cached_derivative(src: Path, target: Path, max_side: int, quality: int) -> tuple[Path, bool]:
+        cache_key = (src.resolve(), max_side, quality)
+        if cache_key in derivative_cache:
+            return derivative_cache[cache_key]
+        out_path, downscaled = _normalize_image_file(src, target, max_side=max_side, quality=quality)
+        derivative_cache[cache_key] = (out_path, downscaled)
+        return out_path, downscaled
+
     for src_path, mime_hint in source_files:
         if not src_path.exists():
             continue
@@ -952,14 +1019,34 @@ def _prepare_source_page_images(
             pdf_dir = work_dir / f"pdf_pages_{page_cursor}"
             rendered = render_pdf_pages_to_images(src_path, pdf_dir, dpi=PDF_VERIFICATION_RENDER_DPI)
             for p_img in rendered:
-                out_img = work_dir / f"page_{page_cursor:03d}.png"
-                _normalize_image_file(p_img, out_img, max_side=MAX_VERIFICATION_IMAGE_SIDE)
-                ordered_pages.append((page_cursor, out_img))
+                out_img = work_dir / f"page_{page_cursor:03d}.jpg"
+                deriv, downscaled = _build_cached_derivative(
+                    p_img, out_img, MAX_VERIFICATION_IMAGE_SIDE, VERIFICATION_IMAGE_JPEG_QUALITY
+                )
+                ordered_pages.append(
+                    _PreparedVerificationPage(
+                        page_num=page_cursor,
+                        derivative_path=deriv,
+                        source_path=p_img,
+                        mime_type=VERIFICATION_IMAGE_MIME_TYPE,
+                        was_downscaled=downscaled,
+                    )
+                )
                 page_cursor += 1
         else:
-            out_img = work_dir / f"page_{page_cursor:03d}.png"
-            _normalize_image_file(src_path, out_img, max_side=1800)
-            ordered_pages.append((page_cursor, out_img))
+            out_img = work_dir / f"page_{page_cursor:03d}.jpg"
+            deriv, downscaled = _build_cached_derivative(
+                src_path, out_img, MAX_VERIFICATION_IMAGE_SIDE, VERIFICATION_IMAGE_JPEG_QUALITY
+            )
+            ordered_pages.append(
+                _PreparedVerificationPage(
+                    page_num=page_cursor,
+                    derivative_path=deriv,
+                    source_path=src_path,
+                    mime_type=VERIFICATION_IMAGE_MIME_TYPE,
+                    was_downscaled=downscaled,
+                )
+            )
             page_cursor += 1
     return ordered_pages
 
@@ -1612,13 +1699,15 @@ class _GeminiSessionState:
     discovery_attempted: bool = False
     discovered_models: list[str] = field(default_factory=list)
     exhausted_models: set[str] = field(default_factory=set)
+    models_without_thinking: set[str] = field(default_factory=set)
 
 
 @dataclass
 class _GeminiRetryPolicy:
-    """Configurable, test-injectable retry, jitter, thinking-level, and fallback policy."""
+    """Configurable, test-injectable retry, jitter, thinking-config, and fallback policy."""
 
     thinking_level: str = DEFAULT_GEMINI_THINKING_LEVEL
+    thinking_budget: int = DEFAULT_GEMINI_25_THINKING_BUDGET
     max_retries: int = 2
     backoff_seconds: tuple[float, ...] = DEFAULT_GEMINI_RETRY_BACKOFF_SECONDS
     max_wait_seconds: float = 15.0
@@ -1635,12 +1724,13 @@ class _GeminiAttemptResult:
     ok: bool
     model: str
     category: Literal["success", "transient", "not_found", "bad_request", "permanent"]
-    status_code: int
+    status_code: int | None
     attempts: int
     url: str
     message: str
     payload: dict[str, Any] | None = None
     resp: Any = None
+    is_timeout: bool = False
 
 
 def _parse_gemini_version(model_name: str) -> tuple[int, ...]:
@@ -1657,6 +1747,16 @@ def _is_gemini_3_or_newer(model_name: str) -> bool:
     return bool(ver and ver[0] >= 3)
 
 
+def _is_gemini_25_thinking_model(model_name: str) -> bool:
+    """Return True for compatible gemini-2.5-* models supporting thinkingBudget."""
+    ver = _parse_gemini_version(model_name)
+    if len(ver) < 2 or ver[:2] != (2, 5):
+        return False
+    low = (model_name or "").lower()
+    non_thinking_tokens = ("tts", "image", "live", "embedding", "aqa", "imagen", "veo")
+    return not any(tok in low for tok in non_thinking_tokens)
+
+
 def normalize_gemini_thinking_level(level: str | None) -> str:
     """Normalize Gemini 3 thinkingLevel to LOW, MEDIUM, or HIGH (rejecting MINIMAL)."""
     cleaned = str(level or "").strip().upper()
@@ -1665,16 +1765,33 @@ def normalize_gemini_thinking_level(level: str | None) -> str:
     return DEFAULT_GEMINI_THINKING_LEVEL
 
 
-def build_gemini_generation_config(model: str, *, thinking_level: str | None = None) -> dict[str, Any]:
-    """Build generationConfig tailored to Gemini 3.8+ vs older 2.x fallback models."""
+def build_gemini_generation_config(
+    model: str,
+    *,
+    thinking_level: str | None = None,
+    thinking_budget: int | None = None,
+    include_thinking: bool = True,
+) -> dict[str, Any]:
+    """Build generationConfig tailored to Gemini 3.x+, compatible Gemini 2.5-*, and older models."""
     clean_model = _normalize_gemini_model_name(model)
     if _is_gemini_3_or_newer(clean_model):
-        return {
-            "responseMimeType": "application/json",
-            "thinkingConfig": {
+        cfg: dict[str, Any] = {"responseMimeType": "application/json"}
+        if include_thinking:
+            cfg["thinkingConfig"] = {
                 "thinkingLevel": normalize_gemini_thinking_level(thinking_level),
-            },
+            }
+        return cfg
+
+    if _is_gemini_25_thinking_model(clean_model):
+        cfg = {
+            "temperature": 0.1,
+            "responseMimeType": "application/json",
         }
+        if include_thinking:
+            budget = int(thinking_budget if thinking_budget is not None else DEFAULT_GEMINI_25_THINKING_BUDGET)
+            cfg["thinkingConfig"] = {"thinkingBudget": max(0, budget)}
+        return cfg
+
     return {
         "temperature": 0.1,
         "responseMimeType": "application/json",
@@ -1686,12 +1803,37 @@ def _build_gemini_request_body(
     model: str,
     contents: list[dict[str, Any]],
     thinking_level: str | None,
+    thinking_budget: int | None = None,
+    include_thinking: bool = True,
 ) -> dict[str, Any]:
     """Assemble request payload preserving original contents while adapting generationConfig."""
     return {
         "contents": contents,
-        "generationConfig": build_gemini_generation_config(model, thinking_level=thinking_level),
+        "generationConfig": build_gemini_generation_config(
+            model,
+            thinking_level=thinking_level,
+            thinking_budget=thinking_budget,
+            include_thinking=include_thinking,
+        ),
     }
+
+
+def _is_thinking_config_rejected_error(message: str) -> bool:
+    """Detect HTTP 400 error messages explicitly rejecting thinkingConfig/Budget/Level fields."""
+    low = (message or "").lower()
+    return any(
+        tok in low
+        for tok in (
+            "thinkingconfig",
+            "thinking_config",
+            "thinkingbudget",
+            "thinking_budget",
+            "thinkinglevel",
+            "thinking_level",
+            "thinking is not supported",
+            "thinking mode is not supported",
+        )
+    )
 
 
 def _parse_retry_after_seconds(resp: Any) -> float | None:
@@ -1915,24 +2057,65 @@ def _execute_model_with_retries(
     headers: dict[str, str],
     api_key: str,
     policy: _GeminiRetryPolicy,
+    session_state: _GeminiSessionState,
 ) -> _GeminiAttemptResult:
-    """Execute generateContent on one model with bounded exponential backoff for transient errors."""
+    """Execute generateContent on one model with bounded retries for timeouts and transient HTTP codes."""
     clean_model = _normalize_gemini_model_name(model)
     max_attempts = 1 + max(0, int(policy.max_retries))
     url = build_gemini_url(clean_model)
-    body = _build_gemini_request_body(
-        model=clean_model,
-        contents=contents,
-        thinking_level=policy.thinking_level,
-    )
+    include_thinking = clean_model not in session_state.models_without_thinking
+    retried_without_thinking = False
 
-    last_status = 500
+    last_status: int | None = 500
     last_msg = "<empty response body>"
     last_resp: Any = None
+    last_was_timeout = False
+    attempts_used = 0
 
     for attempt_idx in range(max_attempts):
         attempts_used = attempt_idx + 1
-        resp = client.post(url, headers=headers, json=body)
+        body = _build_gemini_request_body(
+            model=clean_model,
+            contents=contents,
+            thinking_level=policy.thinking_level,
+            thinking_budget=policy.thinking_budget,
+            include_thinking=include_thinking,
+        )
+        try:
+            resp = client.post(url, headers=headers, json=body)
+        except httpx.TimeoutException as exc:
+            last_was_timeout = True
+            last_status = None
+            last_resp = None
+            sanitized_exc = _sanitize_ai_error_text(str(exc) or exc.__class__.__name__, api_key)
+            last_msg = f"{exc.__class__.__name__}: {sanitized_exc}"
+            logger.warning(
+                "Gemini generateContent timeout (%s): model=%s attempt=%d/%d path=%s message=%s",
+                exc.__class__.__name__,
+                clean_model,
+                attempts_used,
+                max_attempts,
+                _sanitized_url_path(url),
+                sanitized_exc,
+            )
+            if attempts_used < max_attempts:
+                wait_sec = _compute_retry_wait_seconds(attempt_idx, None, policy)
+                if wait_sec > 0:
+                    policy.sleep_fn(wait_sec)
+                continue
+            return _GeminiAttemptResult(
+                ok=False,
+                model=clean_model,
+                category="transient",
+                status_code=None,
+                attempts=attempts_used,
+                url=url,
+                message=last_msg,
+                resp=None,
+                is_timeout=True,
+            )
+
+        last_was_timeout = False
         last_resp = resp
         last_status = int(getattr(resp, "status_code", 500))
 
@@ -1979,6 +2162,66 @@ def _execute_model_with_retries(
                 resp=resp,
                 api_key=api_key,
             )
+            if (
+                include_thinking
+                and "thinkingConfig" in body.get("generationConfig", {})
+                and _is_thinking_config_rejected_error(msg)
+                and not retried_without_thinking
+            ):
+                logger.warning(
+                    "Gemini model '%s' rejected thinkingConfig (HTTP 400); retrying once without thinkingConfig.",
+                    clean_model,
+                )
+                session_state.models_without_thinking.add(clean_model)
+                include_thinking = False
+                retried_without_thinking = True
+                retry_resp = client.post(
+                    url,
+                    headers=headers,
+                    json=_build_gemini_request_body(
+                        model=clean_model,
+                        contents=contents,
+                        thinking_level=policy.thinking_level,
+                        thinking_budget=policy.thinking_budget,
+                        include_thinking=False,
+                    ),
+                )
+                retry_status = int(getattr(retry_resp, "status_code", 400))
+                attempts_used += 1
+                if 200 <= retry_status < 300:
+                    parsed = _extract_gemini_json_payload(retry_resp.json())
+                    return _GeminiAttemptResult(
+                        ok=True,
+                        model=clean_model,
+                        category="success",
+                        status_code=retry_status,
+                        attempts=attempts_used,
+                        url=url,
+                        message="",
+                        payload=parsed,
+                        resp=retry_resp,
+                    )
+                if retry_status == 400:
+                    msg = _log_gemini_http_diagnostic(
+                        operation="generateContent",
+                        model=clean_model,
+                        status_code=400,
+                        url=url,
+                        resp=retry_resp,
+                        api_key=api_key,
+                    )
+                else:
+                    msg = _extract_google_error_message(retry_resp, api_key)
+                return _GeminiAttemptResult(
+                    ok=False,
+                    model=clean_model,
+                    category="bad_request" if retry_status == 400 else "permanent",
+                    status_code=retry_status,
+                    attempts=attempts_used,
+                    url=url,
+                    message=msg,
+                    resp=retry_resp,
+                )
             return _GeminiAttemptResult(
                 ok=False,
                 model=clean_model,
@@ -2041,11 +2284,19 @@ def _execute_model_with_retries(
         model=clean_model,
         category="transient",
         status_code=last_status,
-        attempts=max_attempts,
+        attempts=attempts_used or max_attempts,
         url=url,
         message=last_msg,
         resp=last_resp,
+        is_timeout=last_was_timeout,
     )
+
+
+def _format_attempt_failure_summary(res: _GeminiAttemptResult) -> str:
+    """Format concise per-attempt failure clause for primary/fallback error messages."""
+    if res.is_timeout or res.status_code is None:
+        return f"timed out after {res.attempts} attempt(s)"
+    return f"returned HTTP {res.status_code} after {res.attempts} attempt(s)"
 
 
 def _post_gemini_multimodal(
@@ -2056,13 +2307,14 @@ def _post_gemini_multimodal(
     prompt_text: str,
     mime_type: str,
     payload_bytes: bytes,
+    encoded_payload: str | None = None,
     retry_policy: _GeminiRetryPolicy | None = None,
 ) -> tuple[dict[str, Any], str]:
-    """Post Vision request with Gemini 3 compatibility, bounded retries, and ListModels fallback."""
+    """Post Vision request with Gemini thinking config, timeout/transient retries, and ListModels fallback."""
     policy = retry_policy or _GeminiRetryPolicy()
     clean_api_key = (api_key or "").strip()
     primary_model = _normalize_gemini_model_name(session_state.active_model)
-    encoded = base64.b64encode(payload_bytes).decode("ascii")
+    encoded = encoded_payload if encoded_payload is not None else base64.b64encode(payload_bytes).decode("ascii")
     contents: list[dict[str, Any]] = [
         {
             "role": "user",
@@ -2081,11 +2333,13 @@ def _post_gemini_multimodal(
         headers=headers,
         api_key=clean_api_key,
         policy=policy,
+        session_state=session_state,
     )
     if primary_res.ok and primary_res.payload is not None:
         return primary_res.payload, primary_model
 
     primary_path = _sanitized_url_path(primary_res.url)
+    primary_summary = _format_attempt_failure_summary(primary_res)
 
     # Permanent client/auth/invalid-request errors must NOT trigger fallback or discovery
     if primary_res.category == "bad_request":
@@ -2125,16 +2379,16 @@ def _post_gemini_multimodal(
             )
         except _GeminiDiscoveryError as exc:
             raise ValueError(
-                f"Gemini Vision unavailable: {primary_model} returned HTTP {primary_res.status_code} "
-                f"after {primary_res.attempts} attempt(s) (path={primary_path}, detail={primary_res.message}); "
+                f"Gemini Vision unavailable: {primary_model} {primary_summary} "
+                f"(path={primary_path}, detail={primary_res.message}); "
                 f"model discovery request failed: {exc}"
             ) from exc
 
     candidates = [m for m in session_state.discovered_models if m not in tried_models]
     if not candidates:
         raise ValueError(
-            f"Gemini Vision unavailable: {primary_model} returned HTTP {primary_res.status_code} "
-            f"after {primary_res.attempts} attempt(s) (path={primary_path}, detail={primary_res.message}); "
+            f"Gemini Vision unavailable: {primary_model} {primary_summary} "
+            f"(path={primary_path}, detail={primary_res.message}); "
             "no compatible generateContent Gemini model was returned by ListModels."
         )
 
@@ -2154,6 +2408,7 @@ def _post_gemini_multimodal(
             headers=headers,
             api_key=clean_api_key,
             policy=policy,
+            session_state=session_state,
         )
         if cand_res.ok and cand_res.payload is not None:
             session_state.active_model = candidate
@@ -2179,7 +2434,10 @@ def _post_gemini_multimodal(
                 f"(HTTP 400, path={_sanitized_url_path(cand_res.url)}): {cand_res.message}"
             )
 
-        fallback_failures.append(f"{candidate} (HTTP {cand_res.status_code} x{cand_res.attempts})")
+        if cand_res.is_timeout or cand_res.status_code is None:
+            fallback_failures.append(f"{candidate} (timeout x{cand_res.attempts})")
+        else:
+            fallback_failures.append(f"{candidate} (HTTP {cand_res.status_code} x{cand_res.attempts})")
         if (
             cand_res.category == "transient"
             and cand_res.status_code == 429
@@ -2194,17 +2452,33 @@ def _post_gemini_multimodal(
         )
 
     raise ValueError(
-        f"Gemini Vision unavailable: {primary_model} returned HTTP {primary_res.status_code} "
-        f"after {primary_res.attempts} attempt(s) (path={primary_path}, detail={primary_res.message}); "
+        f"Gemini Vision unavailable: {primary_model} {primary_summary} "
+        f"(path={primary_path}, detail={primary_res.message}); "
         f"compatible fallback models also unavailable ({', '.join(fallback_failures)})."
     )
+
+
+def _should_retry_with_high_res(
+    page_conf: float,
+    findings: list[OmrFinding],
+    page: _PreparedVerificationPage,
+) -> bool:
+    """Retry at higher resolution once when a downscaled JPEG yields low/blur-uncertain confidence."""
+    if not page.was_downscaled or not page.source_path.exists():
+        return False
+    if page_conf < HIGH_RES_CONFIDENCE_THRESHOLD:
+        return True
+    clarity_tokens = ("blur", "blurry", "unclear", "illegible", "unreadable", "resolution", "smudg", "too small", "hard to read")
+    for f in findings:
+        if f.status == "uncertain" and any(tok in f.description.lower() for tok in clarity_tokens):
+            return True
+    return False
 
 
 def _verify_single_image_page(
     client: Any,
     *,
-    img_path: Path,
-    page_num: int,
+    page: _PreparedVerificationPage,
     total_pages: int,
     m_start: int,
     m_end: int,
@@ -2219,42 +2493,92 @@ def _verify_single_image_page(
     page_errors: list[str],
 ) -> str | None:
     prompt_text = _build_page_verification_prompt(
-        page_num=page_num,
+        page_num=page.page_num,
         total_pages=total_pages,
         m_start=m_start,
         m_end=m_end,
         measure_summary=measure_summary,
         flagged_context=flagged_context,
     )
+    if page.encoded_b64 is None:
+        raw_bytes = page.derivative_path.read_bytes()
+        page.encoded_b64 = base64.b64encode(raw_bytes).decode("ascii")
+    else:
+        raw_bytes = b""
+
     try:
         parsed, resolved_model = _post_gemini_multimodal(
             client,
             session_state=session_state,
             api_key=api_key,
             prompt_text=prompt_text,
-            mime_type="image/png",
-            payload_bytes=img_path.read_bytes(),
+            mime_type=page.mime_type,
+            payload_bytes=raw_bytes,
+            encoded_payload=page.encoded_b64,
             retry_policy=retry_policy,
         )
         session_state.active_model = resolved_model
         raw_conf = parsed.get("page_confidence")
         if not isinstance(raw_conf, (int, float)) or not math.isfinite(float(raw_conf)):
-            page_errors.append(f"Page {page_num}: missing numeric page_confidence.")
+            page_errors.append(f"Page {page.page_num}: missing numeric page_confidence.")
             return resolved_model
         page_conf = max(0.0, min(100.0, float(raw_conf)))
-        page_confidences.append(page_conf)
-        ai_findings.extend(
-            _parse_gemini_findings(
-                parsed.get("findings"),
-                default_page=page_num,
-                default_measure=m_start,
-                default_conf=page_conf,
-                original_musicxml=original_musicxml,
-            )
+        parsed_findings = _parse_gemini_findings(
+            parsed.get("findings"),
+            default_page=page.page_num,
+            default_measure=m_start,
+            default_conf=page_conf,
+            original_musicxml=original_musicxml,
         )
+
+        if _should_retry_with_high_res(page_conf, parsed_findings, page):
+            hires_path = page.derivative_path.with_name(f"page_{page.page_num:03d}_hires.jpg")
+            try:
+                _normalize_image_file(
+                    page.source_path,
+                    hires_path,
+                    max_side=HIGH_RES_VERIFICATION_IMAGE_SIDE,
+                    quality=HIGH_RES_VERIFICATION_JPEG_QUALITY,
+                )
+                hires_bytes = hires_path.read_bytes()
+                hi_parsed, hi_model = _post_gemini_multimodal(
+                    client,
+                    session_state=session_state,
+                    api_key=api_key,
+                    prompt_text=prompt_text,
+                    mime_type=VERIFICATION_IMAGE_MIME_TYPE,
+                    payload_bytes=hires_bytes,
+                    retry_policy=retry_policy,
+                )
+                hi_raw_conf = hi_parsed.get("page_confidence")
+                if isinstance(hi_raw_conf, (int, float)) and math.isfinite(float(hi_raw_conf)):
+                    hi_conf = max(0.0, min(100.0, float(hi_raw_conf)))
+                    hi_findings = _parse_gemini_findings(
+                        hi_parsed.get("findings"),
+                        default_page=page.page_num,
+                        default_measure=m_start,
+                        default_conf=hi_conf,
+                        original_musicxml=original_musicxml,
+                    )
+                    init_uncertain = sum(1 for f in parsed_findings if f.status == "uncertain")
+                    hi_uncertain = sum(1 for f in hi_findings if f.status == "uncertain")
+                    if hi_conf >= page_conf or hi_uncertain < init_uncertain:
+                        page_conf = hi_conf
+                        parsed_findings = hi_findings
+                        resolved_model = hi_model
+                        session_state.active_model = hi_model
+            except (httpx.TimeoutException, httpx.HTTPError, ValueError, json.JSONDecodeError, OSError) as hi_exc:
+                logger.warning(
+                    "High-resolution verification fallback failed for page %d; keeping standard derivative result: %s",
+                    page.page_num,
+                    _sanitize_ai_error_text(str(hi_exc), api_key),
+                )
+
+        page_confidences.append(page_conf)
+        ai_findings.extend(parsed_findings)
         return resolved_model
     except (httpx.TimeoutException, httpx.HTTPError, ValueError, json.JSONDecodeError) as exc:
-        page_errors.append(f"Page {page_num}: {_sanitize_ai_error_text(str(exc), api_key)}")
+        page_errors.append(f"Page {page.page_num}: {_sanitize_ai_error_text(str(exc), api_key)}")
         return None
 
 
@@ -2265,7 +2589,7 @@ def _verify_via_direct_pdf_fallback(
     structural_report: OmrVerificationReport,
     session_state: _GeminiSessionState,
     api_key: str,
-    timeout_sec: float,
+    http_timeout: httpx.Timeout | float,
     retry_policy: _GeminiRetryPolicy | None = None,
     client_cls: Any,
     can_revert: bool,
@@ -2342,11 +2666,23 @@ def _verify_via_direct_pdf_fallback(
     with tempfile.TemporaryDirectory(prefix="scriba_omr_pdf_") as tmpdir:
         tmp_path = Path(tmpdir)
         try:
-            with client_cls(timeout=timeout_sec) as client:
+            with client_cls(timeout=http_timeout) as client:
                 for kind, src_path, p_start, p_end, raw_bytes in prepared_items:
                     if kind == "image":
-                        out_img = tmp_path / f"page_{p_start:03d}.png"
-                        _normalize_image_file(src_path, out_img, max_side=1800)
+                        out_img = tmp_path / f"page_{p_start:03d}.jpg"
+                        deriv_path, was_downscaled = _normalize_image_file(
+                            src_path,
+                            out_img,
+                            max_side=MAX_VERIFICATION_IMAGE_SIDE,
+                            quality=VERIFICATION_IMAGE_JPEG_QUALITY,
+                        )
+                        page_obj = _PreparedVerificationPage(
+                            page_num=p_start,
+                            derivative_path=deriv_path,
+                            source_path=src_path,
+                            mime_type=VERIFICATION_IMAGE_MIME_TYPE,
+                            was_downscaled=was_downscaled,
+                        )
                         m_start, m_end, measure_summary = summary_by_page.get(
                             p_start, summaries[-1][1:] if summaries else (1, 1, "")
                         )
@@ -2355,8 +2691,7 @@ def _verify_via_direct_pdf_fallback(
                         )
                         _verify_single_image_page(
                             client,
-                            img_path=out_img,
-                            page_num=p_start,
+                            page=page_obj,
                             total_pages=total_pages,
                             m_start=m_start,
                             m_end=m_end,
@@ -2602,13 +2937,14 @@ def verify_omr_with_gemini_vision(
     session_state = _GeminiSessionState(active_model=_normalize_gemini_model_name(cfg.GEMINI_VISION_MODEL))
     retry_policy = _GeminiRetryPolicy(
         thinking_level=normalize_gemini_thinking_level(getattr(cfg, "GEMINI_THINKING_LEVEL", DEFAULT_GEMINI_THINKING_LEVEL)),
+        thinking_budget=int(getattr(cfg, "GEMINI_25_THINKING_BUDGET", DEFAULT_GEMINI_25_THINKING_BUDGET)),
         max_retries=max(0, int(getattr(cfg, "GEMINI_MAX_RETRIES", 2))),
         max_wait_seconds=max(0.0, float(getattr(cfg, "GEMINI_RETRY_MAX_WAIT_SECONDS", 15.0))),
         jitter_max_seconds=max(0.0, float(getattr(cfg, "GEMINI_RETRY_JITTER_MAX_SECONDS", 0.5))),
         sleep_fn=sleep_fn or time.sleep,
         jitter_fn=jitter_fn or random.uniform,
     )
-    timeout_sec = float(cfg.GEMINI_API_TIMEOUT_SECONDS or 45.0)
+    http_timeout = build_gemini_http_timeout(cfg)
     client_cls = http_client_factory or httpx.Client
 
     ai_findings: list[OmrFinding] = []
@@ -2627,7 +2963,7 @@ def verify_omr_with_gemini_vision(
                     structural_report=structural_report,
                     session_state=session_state,
                     api_key=api_key,
-                    timeout_sec=timeout_sec,
+                    http_timeout=http_timeout,
                     retry_policy=retry_policy,
                     client_cls=client_cls,
                     can_revert=can_revert,
@@ -2675,18 +3011,17 @@ def verify_omr_with_gemini_vision(
         summary_by_page = {p_num: (m_start, m_end, txt) for p_num, m_start, m_end, txt in summaries}
 
         try:
-            with client_cls(timeout=timeout_sec) as client:
-                for page_num, img_path in page_images:
+            with client_cls(timeout=http_timeout) as client:
+                for page_obj in page_images:
                     m_start, m_end, measure_summary = summary_by_page.get(
-                        page_num, summaries[-1][1:] if summaries else (1, 1, "")
+                        page_obj.page_num, summaries[-1][1:] if summaries else (1, 1, "")
                     )
                     flagged_ctx = _build_flagged_measure_context(
                         musicxml, structural_report.flagged_measures, m_start, m_end
                     )
                     _verify_single_image_page(
                         client,
-                        img_path=img_path,
-                        page_num=page_num,
+                        page=page_obj,
                         total_pages=len(page_images),
                         m_start=m_start,
                         m_end=m_end,
