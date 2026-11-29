@@ -6,11 +6,14 @@ from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 _BACKEND_DIR = Path(__file__).resolve().parents[2]
-DEFAULT_GEMINI_VISION_MODEL: str = "gemini-2.5-flash"
+DEFAULT_GEMINI_VISION_MODEL: str = "gemini-3.8-flash"
+DEFAULT_GEMINI_THINKING_LEVEL: Literal["LOW", "MEDIUM", "HIGH"] = "LOW"
+SUPPORTED_GEMINI_3_THINKING_LEVELS: tuple[str, ...] = ("LOW", "MEDIUM", "HIGH")
 GEMINI_VISION_PREFERRED_MODELS: tuple[str, ...] = (
+    "gemini-3.8-flash",
     "gemini-2.5-flash",
-    "gemini-2.5-pro",
     "gemini-2.0-flash",
+    "gemini-2.5-pro",
 )
 GEMINI_VISION_FALLBACK_MODELS: tuple[str, ...] = GEMINI_VISION_PREFERRED_MODELS
 
@@ -123,7 +126,11 @@ class Settings(BaseSettings):
     SOURCE_SEPARATION_BACKEND: str = "none"
     GEMINI_API_KEY: str = ""
     GEMINI_VISION_MODEL: str = DEFAULT_GEMINI_VISION_MODEL
+    GEMINI_THINKING_LEVEL: str = DEFAULT_GEMINI_THINKING_LEVEL
     GEMINI_API_TIMEOUT_SECONDS: float = 45.0
+    GEMINI_MAX_RETRIES: int = 2
+    GEMINI_RETRY_MAX_WAIT_SECONDS: float = 15.0
+    GEMINI_RETRY_JITTER_MAX_SECONDS: float = 0.5
 
     # Billing (Stripe)
     STRIPE_SECRET_KEY: str = ""

@@ -154,6 +154,8 @@ def test_gemini_vision_unavailable_and_failed_responses_never_fabricate_confiden
         source_files=[(img_path, "image/png")],
         settings=Settings(GEMINI_API_KEY="fake-server-key"),
         http_client_factory=_RateLimitClient,
+        sleep_fn=lambda _: None,
+        jitter_fn=lambda _a, _b: 0.0,
     )
     assert rate_limited_report.score_status == "ai_failed"
     assert rate_limited_report.ai_verified is False
@@ -547,7 +549,7 @@ def test_gemini_vision_rejects_partial_page_failure_and_redacts_timeout_errors(t
                 def json(self):
                     return {"candidates": [{"content": {"parts": [{"text": json.dumps({"page_confidence": 95, "findings": []})}]}}]}
 
-            return _Resp(500 if self.calls == 2 else 200)
+            return _Resp(403 if self.calls == 2 else 200)
 
     partial_report = verify_omr_with_gemini_vision(
         xml,
@@ -936,49 +938,61 @@ def test_gemini_url_builder_api_key_stripping_and_selection_order():
     from app.core.config import DEFAULT_GEMINI_VISION_MODEL
     from app.notation.omr_verification import _select_discovered_gemini_models, build_gemini_url
 
-    assert DEFAULT_GEMINI_VISION_MODEL == "gemini-2.5-flash"
-    assert Settings(GEMINI_API_KEY="k").GEMINI_VISION_MODEL == "gemini-2.5-flash"
+    assert DEFAULT_GEMINI_VISION_MODEL == "gemini-3.8-flash"
+    assert Settings(GEMINI_API_KEY="k").GEMINI_VISION_MODEL == "gemini-3.8-flash"
+    assert (
+        Settings(GEMINI_API_KEY="k", GEMINI_VISION_MODEL="gemini-2.5-flash").GEMINI_VISION_MODEL
+        == "gemini-2.5-flash"
+    )
 
-    expected = "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent"
-    assert build_gemini_url("gemini-2.5-flash") == expected
-    assert build_gemini_url("  gemini-2.5-flash \n ") == expected
-    assert build_gemini_url("models/gemini-2.5-flash") == expected
-    assert build_gemini_url("/models/models/gemini-2.5-flash/") == expected
-    assert build_gemini_url("models/gemini-2.5-flash:generateContent") == expected
-    assert "/models/models/" not in build_gemini_url("models/gemini-2.5-flash")
-    assert build_gemini_url("gemini-2.5-flash:generateContent").count(":generateContent") == 1
+    expected = "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash:generateContent"
+    assert build_gemini_url("gemini-3.8-flash") == expected
+    assert build_gemini_url("  gemini-3.8-flash \n ") == expected
+    assert build_gemini_url("models/gemini-3.8-flash") == expected
+    assert build_gemini_url("/models/models/gemini-3.8-flash/") == expected
+    assert build_gemini_url("models/gemini-3.8-flash:generateContent") == expected
+    assert "/models/models/" not in build_gemini_url("models/gemini-3.8-flash")
+    assert build_gemini_url("gemini-3.8-flash:generateContent").count(":generateContent") == 1
 
-    # Preferred order: gemini-2.5-flash -> gemini-2.5-pro -> gemini-2.0-flash, skipping duplicates & non-generateContent
+    # Priority: gemini-3.8-flash -> compatible Flash models (newest first) -> compatible Pro models (newest first)
     ranked = _select_discovered_gemini_models(
         [
             {"name": "models/embedding-001", "supportedGenerationMethods": ["embedContent"]},
             {"name": "models/gemini-legacy-text", "supportedGenerationMethods": ["generateText"]},
             {"name": "gemini-2.0-flash", "supportedGenerationMethods": ["generateContent"]},
             {"name": "models/gemini-2.5-pro", "supportedGenerationMethods": ["generateContent"]},
+            {"name": "models/gemini-3.0-pro", "supportedGenerationMethods": ["generateContent"]},
             {"name": "models/gemini-2.5-flash", "supportedGenerationMethods": ["generateContent"]},
             {"name": "gemini-2.5-flash", "supportedGenerationMethods": ["generateContent"]},  # duplicate
-            {"name": "models/gemini-1.5-pro", "supportedGenerationMethods": ["generateContent"]},
-        ],
-        excluded_models={"gemini-1.5-pro"},
-    )
-    assert ranked == ["gemini-2.5-flash", "gemini-2.5-pro", "gemini-2.0-flash"]
-
-    # When preferred trio is absent, select newest gemini-*-flash then gemini-*-pro
-    newer_ranked = _select_discovered_gemini_models(
-        [
-            {"name": "models/gemini-3.0-pro", "supportedGenerationMethods": ["generateContent"]},
-            {"name": "models/gemini-2.5-flash-lite", "supportedGenerationMethods": ["generateContent"]},
-            {"name": "models/gemini-3.0-flash", "supportedGenerationMethods": ["generateContent"]},
-            {"name": "models/gemini-1.5-flash", "supportedGenerationMethods": ["generateContent"]},
+            {"name": "models/gemini-3.8-flash", "supportedGenerationMethods": ["generateContent"]},
             {"name": "models/gemini-audio-only", "supportedGenerationMethods": ["generateContent"], "inputModalities": ["AUDIO"]},
         ],
-        excluded_models=set(),
+        excluded_models={"gemini-old-excluded"},
     )
-    assert newer_ranked == [
-        "gemini-3.0-flash",
-        "gemini-2.5-flash-lite",
-        "gemini-1.5-flash",
+    assert ranked == [
+        "gemini-3.8-flash",
+        "gemini-2.5-flash",
+        "gemini-2.0-flash",
         "gemini-3.0-pro",
+        "gemini-2.5-pro",
+    ]
+
+    # When primary gemini-3.8-flash is excluded, compatible Flash precedes Pro
+    fallback_ranked = _select_discovered_gemini_models(
+        [
+            {"name": "models/gemini-3.8-pro", "supportedGenerationMethods": ["generateContent"]},
+            {"name": "models/gemini-3.8-flash", "supportedGenerationMethods": ["generateContent"]},
+            {"name": "models/gemini-2.5-flash-lite", "supportedGenerationMethods": ["generateContent"]},
+            {"name": "models/gemini-3.0-flash", "supportedGenerationMethods": ["generateContent"]},
+            {"name": "models/gemini-2.5-flash", "supportedGenerationMethods": ["generateContent"]},
+        ],
+        excluded_models={"gemini-3.8-flash"},
+    )
+    assert fallback_ranked == [
+        "gemini-3.0-flash",
+        "gemini-2.5-flash",
+        "gemini-2.5-flash-lite",
+        "gemini-3.8-pro",
     ]
 
 
@@ -1272,11 +1286,14 @@ def test_gemini_dynamic_list_models_discovery_recovery_and_diagnostics(tmp_path:
                 source_files=[(img1, "image/png")],
                 settings=Settings(GEMINI_API_KEY=secret_key, GEMINI_VISION_MODEL="gemini-2.5-flash"),
                 http_client_factory=_make_no_discovery_client(err_spec, gets, posts),
+                sleep_fn=lambda _: None,
+                jitter_fn=lambda _a, _b: 0.0,
             )
 
         assert err_report.score_status == "ai_failed"
         assert gets == []
-        assert len(posts) == 1
+        # Permanent/client/timeout errors do 1 attempt; 429 respects bounded retries without ListModels cycling
+        assert len(posts) == (3 if err_spec == 429 else 1)
         if err_spec == 400:
             err_logs = "\n".join(rec.getMessage() for rec in caplog.records)
             assert "generateContent" in err_logs
@@ -1284,3 +1301,278 @@ def test_gemini_dynamic_list_models_discovery_recovery_and_diagnostics(tmp_path:
             assert "/v1beta/models/gemini-2.5-flash:generateContent" in err_logs
             assert "Google error 400" in err_logs
             assert secret_key not in err_logs
+
+
+def test_gemini_3_generation_config_compatibility(tmp_path: Path):
+    from app.notation.omr_verification import (
+        build_gemini_generation_config,
+        normalize_gemini_thinking_level,
+    )
+
+    # 1. Supported thinkingLevel values + rejection of MINIMAL & invalid settings
+    assert normalize_gemini_thinking_level(None) == "LOW"
+    assert normalize_gemini_thinking_level("low") == "LOW"
+    assert normalize_gemini_thinking_level("medium") == "MEDIUM"
+    assert normalize_gemini_thinking_level("HIGH") == "HIGH"
+    assert normalize_gemini_thinking_level("MINIMAL") == "LOW"
+    assert normalize_gemini_thinking_level("unsupported") == "LOW"
+
+    cfg_3 = build_gemini_generation_config("gemini-3.8-flash", thinking_level="MINIMAL")
+    assert cfg_3 == {
+        "responseMimeType": "application/json",
+        "thinkingConfig": {"thinkingLevel": "LOW"},
+    }
+    for forbidden in ("temperature", "topP", "topK", "candidateCount", "frequencyPenalty", "presencePenalty", "thinkingBudget"):
+        assert forbidden not in cfg_3
+
+    cfg_3_med = build_gemini_generation_config("gemini-3.8-flash", thinking_level="MEDIUM")
+    assert cfg_3_med["thinkingConfig"]["thinkingLevel"] == "MEDIUM"
+
+    # 2. Live request with default Gemini 3.8 Flash sends thinkingConfig & preserves original image/prompt
+    img = tmp_path / "page1.png"
+    Image.new("RGB", (200, 300), color="white").save(img, format="PNG")
+    xml = _sample_musicxml(
+        """
+    <measure number="1">
+      <attributes><divisions>4</divisions><time><beats>4</beats><beat-type>4</beat-type></time><clef><sign>G</sign><line>2</line></clef></attributes>
+      <note><pitch><step>C</step><octave>4</octave></pitch><duration>16</duration><type>whole</type></note>
+    </measure>
+    """
+    )
+
+    captured_bodies: list[dict] = []
+    captured_urls: list[str] = []
+
+    class _Gemini3Client:
+        def __init__(self, **_kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def post(self, url: str, headers=None, json=None):
+            captured_urls.append(url)
+            captured_bodies.append(dict(json or {}))
+
+            class _R:
+                status_code = 200
+
+                def json(self):
+                    return {"candidates": [{"content": {"parts": [{"text": '{"page_confidence": 96, "findings": []}'}]}}]}
+
+            return _R()
+
+    report = verify_omr_with_gemini_vision(
+        xml,
+        source_files=[(img, "image/png")],
+        settings=Settings(GEMINI_API_KEY="k-38", GEMINI_THINKING_LEVEL="HIGH"),
+        http_client_factory=_Gemini3Client,
+    )
+    assert report.ai_verified is True
+    assert report.model_used == "gemini-3.8-flash"
+    assert captured_urls == ["https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash:generateContent"]
+    sent_gen_cfg = captured_bodies[0]["generationConfig"]
+    assert sent_gen_cfg == {"responseMimeType": "application/json", "thinkingConfig": {"thinkingLevel": "HIGH"}}
+    assert captured_bodies[0]["contents"][0]["parts"][1]["inlineData"]["mimeType"] == "image/png"
+
+
+def test_gemini_transient_retries_backoff_retry_after_and_cross_model_fallback(tmp_path: Path):
+    img = tmp_path / "p1.png"
+    Image.new("RGB", (250, 350), color="white").save(img, format="PNG")
+    xml = _sample_musicxml(
+        """
+    <measure number="1">
+      <attributes><divisions>4</divisions><time><beats>4</beats><beat-type>4</beat-type></time><clef><sign>G</sign><line>2</line></clef></attributes>
+      <note><pitch><step>E</step><octave>4</octave></pitch><duration>16</duration><type>whole</type></note>
+    </measure>
+    """
+    )
+
+    class _Resp:
+        def __init__(self, status_code: int, *, payload: dict | None = None, headers: dict | None = None):
+            self.status_code = status_code
+            self._payload = payload or {}
+            self.headers = headers or {}
+            self.text = json.dumps(self._payload)
+
+        def json(self):
+            return self._payload
+
+    # 1. 503 x2 -> 200 on attempt 3 succeeds on primary gemini-3.8-flash with ~1.5s & ~3.5s backoff
+    waits: list[float] = []
+    urls_1: list[str] = []
+
+    class _RecoverOnRetryClient:
+        def __init__(self, **_kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def post(self, url: str, **_kwargs):
+            urls_1.append(url)
+            if len(urls_1) <= 2:
+                return _Resp(503, payload={"error": {"message": "Model overloaded"}})
+            return _Resp(200, payload={"candidates": [{"content": {"parts": [{"text": '{"page_confidence": 95, "findings": []}'}]}}]})
+
+    rep1 = verify_omr_with_gemini_vision(
+        xml,
+        source_files=[(img, "image/png")],
+        settings=Settings(GEMINI_API_KEY="key-retry"),
+        http_client_factory=_RecoverOnRetryClient,
+        sleep_fn=waits.append,
+        jitter_fn=lambda _a, _b: 0.25,
+    )
+    assert rep1.ai_verified is True
+    assert rep1.model_used == "gemini-3.8-flash"
+    assert len(urls_1) == 3
+    assert waits == [1.75, 3.75]
+
+    # 2. Primary gemini-3.8-flash exhausts 3 attempts on 503 -> ListModels -> modality 400 on first candidate -> succeeds on Flash fallback
+    waits_2: list[float] = []
+    posts_2: list[tuple[str, dict]] = []
+    gets_2: list[str] = []
+
+    class _FallbackAfter503Client:
+        def __init__(self, **_kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def get(self, url: str, **_kwargs):
+            gets_2.append(url)
+            return _Resp(
+                200,
+                payload={
+                    "models": [
+                        {"name": "models/gemini-3.8-flash", "supportedGenerationMethods": ["generateContent"]},  # already exhausted
+                        {"name": "models/gemini-3.0-flash", "supportedGenerationMethods": ["generateContent"]},
+                        {"name": "models/gemini-2.5-flash", "supportedGenerationMethods": ["generateContent"]},
+                        {"name": "models/gemini-2.5-pro", "supportedGenerationMethods": ["generateContent"]},
+                    ]
+                },
+            )
+
+        def post(self, url: str, headers=None, json=None):
+            posts_2.append((url, dict(json or {})))
+            if "/models/gemini-3.8-flash:generateContent" in url:
+                return _Resp(503, payload={"error": {"message": "gemini-3.8-flash overloaded"}})
+            if "/models/gemini-3.0-flash:generateContent" in url:
+                return _Resp(400, payload={"error": {"message": "Image input modality is not enabled for gemini-3.0-flash"}})
+            assert "/models/gemini-2.5-flash:generateContent" in url
+            return _Resp(200, payload={"candidates": [{"content": {"parts": [{"text": '{"page_confidence": 92, "findings": []}'}]}}]})
+
+    rep2 = verify_omr_with_gemini_vision(
+        xml,
+        source_files=[(img, "image/png")],
+        settings=Settings(GEMINI_API_KEY="key-fb"),
+        http_client_factory=_FallbackAfter503Client,
+        sleep_fn=waits_2.append,
+        jitter_fn=lambda _a, _b: 0.0,
+    )
+    assert rep2.ai_verified is True
+    assert rep2.model_used == "gemini-2.5-flash"
+    assert gets_2 == ["https://generativelanguage.googleapis.com/v1beta/models"]
+    assert [u for u, _ in posts_2] == [
+        "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash:generateContent",
+        "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash:generateContent",
+        "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash:generateContent",
+        "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.0-flash:generateContent",
+        "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent",
+    ]
+    assert waits_2 == [1.5, 3.5]
+    # Contents preserved identically across retries and model switches; generationConfig adapted for 2.5
+    assert posts_2[0][1]["contents"] == posts_2[-1][1]["contents"]
+    assert "thinkingConfig" in posts_2[0][1]["generationConfig"]
+    assert "thinkingConfig" not in posts_2[-1][1]["generationConfig"]
+
+    # 3. 500/502/504 bounded retries + exhausted fallback produces concise actionable error
+    def _make_all_fail_transient_client(code: int, urls_out: list[str]):
+        class _AllFailTransientClient:
+            def __init__(self, **_kwargs):
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def get(self, *_args, **_kwargs):
+                return _Resp(200, payload={"models": [{"name": "models/gemini-2.5-flash", "supportedGenerationMethods": ["generateContent"]}]})
+
+            def post(self, url: str, **_kwargs):
+                urls_out.append(url)
+                return _Resp(code, payload={"error": {"message": f"Backend error {code}"}})
+
+        return _AllFailTransientClient
+
+    for transient_code in (500, 502, 503, 504):
+        attempts_t: list[str] = []
+        rep_t = verify_omr_with_gemini_vision(
+            xml,
+            source_files=[(img, "image/png")],
+            settings=Settings(GEMINI_API_KEY="key-t"),
+            http_client_factory=_make_all_fail_transient_client(transient_code, attempts_t),
+            sleep_fn=lambda _: None,
+            jitter_fn=lambda _a, _b: 0.0,
+        )
+        assert rep_t.score_status == "ai_failed"
+        assert len(attempts_t) == 6  # 3 on gemini-3.8-flash + 3 on gemini-2.5-flash
+        err_msg = rep_t.ai_error or ""
+        assert "gemini-3.8-flash" in err_msg
+        assert f"HTTP {transient_code}" in err_msg
+        assert "3 attempt(s)" in err_msg
+        assert "fallback models also unavailable" in err_msg
+
+    # 4. 429 respects Retry-After header (capped by max_wait_seconds) and stops without cycling models
+    waits_429: list[float] = []
+    posts_429: list[str] = []
+    gets_429: list[str] = []
+
+    class _Quota429Client:
+        def __init__(self, **_kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def get(self, url: str, **_kwargs):
+            gets_429.append(url)
+            return _Resp(200, payload={"models": []})
+
+        def post(self, url: str, **_kwargs):
+            posts_429.append(url)
+            return _Resp(
+                429,
+                payload={"error": {"status": "RESOURCE_EXHAUSTED", "message": "Quota exceeded for project."}},
+                headers={"Retry-After": "9" if len(posts_429) == 1 else "60"},
+            )
+
+    rep_429 = verify_omr_with_gemini_vision(
+        xml,
+        source_files=[(img, "image/png")],
+        settings=Settings(GEMINI_API_KEY="key-q", GEMINI_RETRY_MAX_WAIT_SECONDS=12.0),
+        http_client_factory=_Quota429Client,
+        sleep_fn=waits_429.append,
+        jitter_fn=lambda _a, _b: 0.0,
+    )
+    assert rep_429.score_status == "ai_failed"
+    assert gets_429 == []
+    assert len(posts_429) == 3
+    assert waits_429 == [9.0, 12.0]  # Retry-After honored & capped at max_wait_seconds
+    assert "429" in (rep_429.ai_error or "")
+    assert "fallback=not attempted" in (rep_429.ai_error or "")

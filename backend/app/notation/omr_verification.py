@@ -8,12 +8,16 @@ import hashlib
 import json
 import logging
 import math
+import random
 import re
 import tempfile
+import time
 import uuid
 import xml.etree.ElementTree as ET
-from dataclasses import dataclass
+from collections.abc import Callable
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import urlencode, urlsplit
@@ -23,8 +27,10 @@ from PIL import Image
 from pydantic import BaseModel, Field, ValidationError
 
 from app.core.config import (
+    DEFAULT_GEMINI_THINKING_LEVEL,
     DEFAULT_GEMINI_VISION_MODEL,
     GEMINI_VISION_PREFERRED_MODELS,
+    SUPPORTED_GEMINI_3_THINKING_LEVELS,
     Settings,
     get_settings,
 )
@@ -51,6 +57,9 @@ MAX_DIRECT_PDF_BYTES = 14 * 1024 * 1024
 MAX_DIRECT_PDF_PAGES = 100
 GEMINI_LIST_MODELS_URL = "https://generativelanguage.googleapis.com/v1beta/models"
 MAX_LIST_MODELS_PAGES = 10
+TRANSIENT_GEMINI_STATUS_CODES = frozenset({429, 500, 502, 503, 504})
+DEFAULT_GEMINI_RETRY_BACKOFF_SECONDS: tuple[float, ...] = (1.5, 3.5)
+MAX_FALLBACK_CANDIDATE_MODELS = 3
 
 
 _NOTE_TYPE_QUARTERS: dict[str, float] = {
@@ -1597,18 +1606,164 @@ class _GeminiDiscoveryError(ValueError):
 
 @dataclass
 class _GeminiSessionState:
-    """Tracks the active Gemini model and ensures ListModels is invoked at most once per run."""
+    """Tracks active model and non-recursive ListModels discovery state for a run."""
 
     active_model: str
     discovery_attempted: bool = False
+    discovered_models: list[str] = field(default_factory=list)
+    exhausted_models: set[str] = field(default_factory=set)
+
+
+@dataclass
+class _GeminiRetryPolicy:
+    """Configurable, test-injectable retry, jitter, thinking-level, and fallback policy."""
+
+    thinking_level: str = DEFAULT_GEMINI_THINKING_LEVEL
+    max_retries: int = 2
+    backoff_seconds: tuple[float, ...] = DEFAULT_GEMINI_RETRY_BACKOFF_SECONDS
+    max_wait_seconds: float = 15.0
+    jitter_max_seconds: float = 0.5
+    max_fallback_models: int = MAX_FALLBACK_CANDIDATE_MODELS
+    sleep_fn: Callable[[float], None] = time.sleep
+    jitter_fn: Callable[[float, float], float] = random.uniform
+
+
+@dataclass
+class _GeminiAttemptResult:
+    """Structured outcome of executing one model across its bounded retry budget."""
+
+    ok: bool
+    model: str
+    category: Literal["success", "transient", "not_found", "bad_request", "permanent"]
+    status_code: int
+    attempts: int
+    url: str
+    message: str
+    payload: dict[str, Any] | None = None
+    resp: Any = None
 
 
 def _parse_gemini_version(model_name: str) -> tuple[int, ...]:
-    """Extract numeric Gemini version tuple (e.g. 'gemini-2.5-flash' -> (2, 5))."""
+    """Extract numeric Gemini version tuple (e.g. 'gemini-3.8-flash' -> (3, 8))."""
     match = re.search(r"gemini-(\d+(?:\.\d+)*)", (model_name or "").lower())
     if not match:
         return ()
     return tuple(int(part) for part in match.group(1).split("."))
+
+
+def _is_gemini_3_or_newer(model_name: str) -> bool:
+    """Return True for Gemini 3.x+ models requiring thinkingConfig instead of legacy controls."""
+    ver = _parse_gemini_version(model_name)
+    return bool(ver and ver[0] >= 3)
+
+
+def normalize_gemini_thinking_level(level: str | None) -> str:
+    """Normalize Gemini 3 thinkingLevel to LOW, MEDIUM, or HIGH (rejecting MINIMAL)."""
+    cleaned = str(level or "").strip().upper()
+    if cleaned in SUPPORTED_GEMINI_3_THINKING_LEVELS:
+        return cleaned
+    return DEFAULT_GEMINI_THINKING_LEVEL
+
+
+def build_gemini_generation_config(model: str, *, thinking_level: str | None = None) -> dict[str, Any]:
+    """Build generationConfig tailored to Gemini 3.8+ vs older 2.x fallback models."""
+    clean_model = _normalize_gemini_model_name(model)
+    if _is_gemini_3_or_newer(clean_model):
+        return {
+            "responseMimeType": "application/json",
+            "thinkingConfig": {
+                "thinkingLevel": normalize_gemini_thinking_level(thinking_level),
+            },
+        }
+    return {
+        "temperature": 0.1,
+        "responseMimeType": "application/json",
+    }
+
+
+def _build_gemini_request_body(
+    *,
+    model: str,
+    contents: list[dict[str, Any]],
+    thinking_level: str | None,
+) -> dict[str, Any]:
+    """Assemble request payload preserving original contents while adapting generationConfig."""
+    return {
+        "contents": contents,
+        "generationConfig": build_gemini_generation_config(model, thinking_level=thinking_level),
+    }
+
+
+def _parse_retry_after_seconds(resp: Any) -> float | None:
+    """Parse HTTP Retry-After header (numeric seconds or HTTP-date) into non-negative seconds."""
+    headers = getattr(resp, "headers", None)
+    if not headers:
+        return None
+    raw_val: Any = None
+    if hasattr(headers, "get"):
+        raw_val = headers.get("Retry-After")
+        if raw_val is None:
+            raw_val = headers.get("retry-after")
+    if raw_val is None and isinstance(headers, dict):
+        for k, v in headers.items():
+            if str(k).lower() == "retry-after":
+                raw_val = v
+                break
+    if raw_val is None:
+        return None
+    txt = str(raw_val).strip()
+    if not txt:
+        return None
+    try:
+        secs = float(txt)
+        if math.isfinite(secs):
+            return max(0.0, secs)
+    except ValueError:
+        pass
+    try:
+        dt = parsedate_to_datetime(txt)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=UTC)
+        delta = (dt - datetime.now(UTC)).total_seconds()
+        return max(0.0, delta)
+    except Exception:
+        return None
+
+
+def _compute_retry_wait_seconds(retry_index: int, resp: Any, policy: _GeminiRetryPolicy) -> float:
+    """Compute bounded wait seconds honoring Retry-After when valid, else exponential backoff + jitter."""
+    max_wait = max(0.0, float(policy.max_wait_seconds))
+    retry_after = _parse_retry_after_seconds(resp)
+    if retry_after is not None:
+        return min(max_wait, max(0.0, retry_after))
+
+    if 0 <= retry_index < len(policy.backoff_seconds):
+        base = float(policy.backoff_seconds[retry_index])
+    else:
+        base = 1.5 * (2.33 ** max(0, retry_index))
+    raw_jitter = max(0.0, float(policy.jitter_fn(0.0, max(0.0, float(policy.jitter_max_seconds)))))
+    return min(max_wait, max(0.0, base + raw_jitter))
+
+
+def _is_project_wide_quota_error(resp: Any, message: str) -> bool:
+    """Detect project-wide/general 429 rate-limit errors so we avoid aggressively cycling models."""
+    low = (message or "").lower()
+    if any(tok in low for tok in ("per-model", "per model", "model-specific", "this model is overloaded")):
+        return False
+    json_fn = getattr(resp, "json", None)
+    if callable(json_fn):
+        try:
+            parsed = json_fn()
+            if isinstance(parsed, dict):
+                err = parsed.get("error")
+                if isinstance(err, dict):
+                    status_val = str(err.get("status") or "").strip().upper()
+                    if status_val == "RESOURCE_EXHAUSTED":
+                        return True
+        except Exception:
+            pass
+    # By default, treat HTTP 429 as account/project rate-limit or quota exhaustion unless marked per-model.
+    return True
 
 
 def _is_image_capable_metadata(entry: dict[str, Any]) -> bool:
@@ -1627,7 +1782,7 @@ def _select_discovered_gemini_models(
     excluded_models: set[str],
     require_direct_pdf: bool = False,
 ) -> list[str]:
-    """Filter and rank ListModels entries supporting generateContent."""
+    """Filter and rank ListModels entries: primary Flash -> compatible Flash -> compatible Pro."""
     eligible: list[str] = []
     seen: set[str] = set()
     unsupported_tokens = ("embedding", "aqa", "imagen", "veo", "tts")
@@ -1653,21 +1808,30 @@ def _select_discovered_gemini_models(
         seen.add(clean_name)
         eligible.append(clean_name)
 
-    preferred_index = {m: idx for idx, m in enumerate(GEMINI_VISION_PREFERRED_MODELS)}
-
     def _sort_key(name: str) -> tuple[Any, ...]:
-        if name in preferred_index:
-            return (0, preferred_index[name], ())
         low = name.lower()
-        family_rank = 1 if "flash" in low else (2 if "pro" in low else 3)
+        # Priority: 0 = gemini-3.8-flash, 1 = compatible Flash, 2 = compatible Pro, 3 = other Gemini
+        if low == DEFAULT_GEMINI_VISION_MODEL:
+            tier = 0
+        elif "flash" in low:
+            tier = 1
+        elif "pro" in low:
+            tier = 2
+        else:
+            tier = 3
+
         version = _parse_gemini_version(low)
         desc_version = tuple(-v for v in (version + (0, 0, 0))[:4])
-        # Prefer stable releases over -lite / -preview / -exp when versions tie
         stability_penalty = (
-            (1 if "lite" in low else 0),
-            (1 if any(tag in low for tag in ("preview", "exp", "experimental")) else 0),
+            1 if "lite" in low else 0,
+            1 if any(tag in low for tag in ("preview", "exp", "experimental")) else 0,
         )
-        return (1, family_rank, desc_version, stability_penalty, name)
+        preferred_tiebreak = (
+            GEMINI_VISION_PREFERRED_MODELS.index(name)
+            if name in GEMINI_VISION_PREFERRED_MODELS
+            else len(GEMINI_VISION_PREFERRED_MODELS)
+        )
+        return (tier, desc_version, stability_penalty, preferred_tiebreak, name)
 
     eligible.sort(key=_sort_key)
     return eligible
@@ -1743,6 +1907,147 @@ def _discover_gemini_models(
     )
 
 
+def _execute_model_with_retries(
+    client: Any,
+    *,
+    model: str,
+    contents: list[dict[str, Any]],
+    headers: dict[str, str],
+    api_key: str,
+    policy: _GeminiRetryPolicy,
+) -> _GeminiAttemptResult:
+    """Execute generateContent on one model with bounded exponential backoff for transient errors."""
+    clean_model = _normalize_gemini_model_name(model)
+    max_attempts = 1 + max(0, int(policy.max_retries))
+    url = build_gemini_url(clean_model)
+    body = _build_gemini_request_body(
+        model=clean_model,
+        contents=contents,
+        thinking_level=policy.thinking_level,
+    )
+
+    last_status = 500
+    last_msg = "<empty response body>"
+    last_resp: Any = None
+
+    for attempt_idx in range(max_attempts):
+        attempts_used = attempt_idx + 1
+        resp = client.post(url, headers=headers, json=body)
+        last_resp = resp
+        last_status = int(getattr(resp, "status_code", 500))
+
+        if 200 <= last_status < 300:
+            parsed = _extract_gemini_json_payload(resp.json())
+            return _GeminiAttemptResult(
+                ok=True,
+                model=clean_model,
+                category="success",
+                status_code=last_status,
+                attempts=attempts_used,
+                url=url,
+                message="",
+                payload=parsed,
+                resp=resp,
+            )
+
+        if last_status == 404:
+            msg = _log_gemini_http_diagnostic(
+                operation="generateContent",
+                model=clean_model,
+                status_code=404,
+                url=url,
+                resp=resp,
+                api_key=api_key,
+            )
+            return _GeminiAttemptResult(
+                ok=False,
+                model=clean_model,
+                category="not_found",
+                status_code=404,
+                attempts=attempts_used,
+                url=url,
+                message=msg,
+                resp=resp,
+            )
+
+        if last_status == 400:
+            msg = _log_gemini_http_diagnostic(
+                operation="generateContent",
+                model=clean_model,
+                status_code=400,
+                url=url,
+                resp=resp,
+                api_key=api_key,
+            )
+            return _GeminiAttemptResult(
+                ok=False,
+                model=clean_model,
+                category="bad_request",
+                status_code=400,
+                attempts=attempts_used,
+                url=url,
+                message=msg,
+                resp=resp,
+            )
+
+        last_msg = _extract_google_error_message(resp, api_key)
+        if last_status in TRANSIENT_GEMINI_STATUS_CODES:
+            logger.warning(
+                "Gemini generateContent transient HTTP %d: model=%s attempt=%d/%d path=%s message=%s",
+                last_status,
+                clean_model,
+                attempts_used,
+                max_attempts,
+                _sanitized_url_path(url),
+                last_msg,
+            )
+            if attempts_used < max_attempts:
+                wait_sec = _compute_retry_wait_seconds(attempt_idx, resp, policy)
+                if wait_sec > 0:
+                    policy.sleep_fn(wait_sec)
+                continue
+            return _GeminiAttemptResult(
+                ok=False,
+                model=clean_model,
+                category="transient",
+                status_code=last_status,
+                attempts=attempts_used,
+                url=url,
+                message=last_msg,
+                resp=resp,
+            )
+
+        logger.warning(
+            "Gemini generateContent permanent HTTP %d: model=%s attempt=%d path=%s message=%s",
+            last_status,
+            clean_model,
+            attempts_used,
+            _sanitized_url_path(url),
+            last_msg,
+        )
+        return _GeminiAttemptResult(
+            ok=False,
+            model=clean_model,
+            category="permanent",
+            status_code=last_status,
+            attempts=attempts_used,
+            url=url,
+            message=last_msg,
+            resp=resp,
+        )
+
+    return _GeminiAttemptResult(
+        ok=False,
+        model=clean_model,
+        category="transient",
+        status_code=last_status,
+        attempts=max_attempts,
+        url=url,
+        message=last_msg,
+        resp=last_resp,
+    )
+
+
 def _post_gemini_multimodal(
     client: Any,
     *,
@@ -1751,138 +2056,147 @@ def _post_gemini_multimodal(
     prompt_text: str,
     mime_type: str,
     payload_bytes: bytes,
+    retry_policy: _GeminiRetryPolicy | None = None,
 ) -> tuple[dict[str, Any], str]:
-    """Post multimodal Vision request and perform controlled ListModels discovery on HTTP 404."""
+    """Post Vision request with Gemini 3 compatibility, bounded retries, and ListModels fallback."""
+    policy = retry_policy or _GeminiRetryPolicy()
     clean_api_key = (api_key or "").strip()
     primary_model = _normalize_gemini_model_name(session_state.active_model)
     encoded = base64.b64encode(payload_bytes).decode("ascii")
-    body = {
-        "contents": [
-            {
-                "role": "user",
-                "parts": [
-                    {"text": prompt_text},
-                    {"inlineData": {"mimeType": mime_type, "data": encoded}},
-                ],
-            }
-        ],
-        "generationConfig": {
-            "temperature": 0.1,
-            "responseMimeType": "application/json",
-        },
-    }
+    contents: list[dict[str, Any]] = [
+        {
+            "role": "user",
+            "parts": [
+                {"text": prompt_text},
+                {"inlineData": {"mimeType": mime_type, "data": encoded}},
+            ],
+        }
+    ]
     headers = {"x-goog-api-key": clean_api_key, "Content-Type": "application/json"}
 
-    def _handle_non_404(resp: Any, model_name: str, url: str) -> tuple[bool, str | None]:
-        if resp.status_code == 429:
-            raise ValueError("Gemini rate limit exceeded (429).")
-        if resp.status_code == 400:
-            msg = _log_gemini_http_diagnostic(
-                operation="generateContent",
-                model=model_name,
-                status_code=400,
-                url=url,
-                resp=resp,
-                api_key=clean_api_key,
-            )
-            return False, msg
-        if resp.status_code >= 400:
-            raise ValueError(f"Gemini API HTTP {resp.status_code}.")
-        return True, None
-
-    primary_url = build_gemini_url(primary_model)
-    resp = client.post(primary_url, headers=headers, json=body)
-    if resp.status_code != 404:
-        ok, err_msg = _handle_non_404(resp, primary_model, primary_url)
-        if ok:
-            return _extract_gemini_json_payload(resp.json()), primary_model
-        raise ValueError(
-            f"Vision request was rejected for Gemini model '{primary_model}' (HTTP 400: {err_msg})."
-        )
-
-    primary_404_msg = _log_gemini_http_diagnostic(
-        operation="generateContent",
+    primary_res = _execute_model_with_retries(
+        client,
         model=primary_model,
-        status_code=404,
-        url=primary_url,
-        resp=resp,
+        contents=contents,
+        headers=headers,
         api_key=clean_api_key,
+        policy=policy,
     )
+    if primary_res.ok and primary_res.payload is not None:
+        return primary_res.payload, primary_model
 
-    if session_state.discovery_attempted:
+    primary_path = _sanitized_url_path(primary_res.url)
+
+    # Permanent client/auth/invalid-request errors must NOT trigger fallback or discovery
+    if primary_res.category == "bad_request":
         raise ValueError(
-            f"Gemini model '{primary_model}' is invalid or unavailable (HTTP 404: {primary_404_msg})."
+            f"Vision request was rejected for Gemini model '{primary_model}' "
+            f"(HTTP 400 after {primary_res.attempts} attempt(s), path={primary_path}, "
+            f"fallback=not attempted): {primary_res.message}"
+        )
+    if primary_res.category == "permanent":
+        raise ValueError(
+            f"Gemini API HTTP {primary_res.status_code} for {primary_model} after {primary_res.attempts} attempt(s) "
+            f"(path={primary_path}, fallback=not attempted): {primary_res.message}"
+        )
+    if (
+        primary_res.category == "transient"
+        and primary_res.status_code == 429
+        and _is_project_wide_quota_error(primary_res.resp, primary_res.message)
+    ):
+        raise ValueError(
+            f"Gemini rate limit exceeded (429): {primary_model} returned HTTP 429 after "
+            f"{primary_res.attempts} attempt(s) (path={primary_path}, fallback=not attempted): "
+            f"{primary_res.message}"
         )
 
-    session_state.discovery_attempted = True
-    try:
-        discovered = _discover_gemini_models(
-            client,
-            api_key=clean_api_key,
-            excluded_models={primary_model},
-            require_direct_pdf=(mime_type == "application/pdf"),
-        )
-    except _GeminiDiscoveryError as exc:
-        raise ValueError(
-            f"Gemini model '{primary_model}' is invalid or unavailable (HTTP 404: {primary_404_msg}); "
-            f"model discovery request failed: {exc}"
-        ) from exc
+    session_state.exhausted_models.add(primary_model)
+    tried_models: set[str] = set(session_state.exhausted_models) | {primary_model}
 
-    if not discovered:
+    # Resolve fallback candidates via ListModels (at most once per verification run)
+    if not session_state.discovery_attempted:
+        session_state.discovery_attempted = True
+        try:
+            session_state.discovered_models = _discover_gemini_models(
+                client,
+                api_key=clean_api_key,
+                excluded_models=tried_models,
+                require_direct_pdf=(mime_type == "application/pdf"),
+            )
+        except _GeminiDiscoveryError as exc:
+            raise ValueError(
+                f"Gemini Vision unavailable: {primary_model} returned HTTP {primary_res.status_code} "
+                f"after {primary_res.attempts} attempt(s) (path={primary_path}, detail={primary_res.message}); "
+                f"model discovery request failed: {exc}"
+            ) from exc
+
+    candidates = [m for m in session_state.discovered_models if m not in tried_models]
+    if not candidates:
         raise ValueError(
-            f"Gemini model '{primary_model}' is invalid or unavailable (HTTP 404: {primary_404_msg}); "
+            f"Gemini Vision unavailable: {primary_model} returned HTTP {primary_res.status_code} "
+            f"after {primary_res.attempts} attempt(s) (path={primary_path}, detail={primary_res.message}); "
             "no compatible generateContent Gemini model was returned by ListModels."
         )
 
-    tried_models: set[str] = {primary_model}
-    discovered_404_models: list[str] = []
-    last_404_msg = primary_404_msg
+    fallback_failures: list[str] = []
     last_rejected: tuple[str, str] | None = None
+    max_fallbacks = max(1, int(policy.max_fallback_models))
 
-    for candidate in discovered:
+    for candidate in candidates[:max_fallbacks]:
         if candidate in tried_models:
             continue
         tried_models.add(candidate)
-        cand_url = build_gemini_url(candidate)
-        cand_resp = client.post(cand_url, headers=headers, json=body)
 
-        if cand_resp.status_code == 404:
-            last_404_msg = _log_gemini_http_diagnostic(
-                operation="generateContent",
-                model=candidate,
-                status_code=404,
-                url=cand_url,
-                resp=cand_resp,
-                api_key=clean_api_key,
-            )
-            discovered_404_models.append(candidate)
-            continue
-
-        ok, cand_err_msg = _handle_non_404(cand_resp, candidate, cand_url)
-        if ok:
-            session_state.active_model = candidate
-            return _extract_gemini_json_payload(cand_resp.json()), candidate
-
-        last_rejected = (candidate, cand_err_msg or "Invalid Vision request")
-        low_msg = last_rejected[1].lower()
-        modality_rejected = any(
-            tok in low_msg for tok in ("image", "modality", "mime", "vision", "not support", "unsupported")
+        cand_res = _execute_model_with_retries(
+            client,
+            model=candidate,
+            contents=contents,
+            headers=headers,
+            api_key=clean_api_key,
+            policy=policy,
         )
-        if not modality_rejected:
+        if cand_res.ok and cand_res.payload is not None:
+            session_state.active_model = candidate
+            return cand_res.payload, candidate
+
+        session_state.exhausted_models.add(candidate)
+        if cand_res.category == "permanent":
+            raise ValueError(
+                f"Gemini API HTTP {cand_res.status_code} for fallback {candidate} "
+                f"(path={_sanitized_url_path(cand_res.url)}): {cand_res.message}"
+            )
+        if cand_res.category == "bad_request":
+            last_rejected = (candidate, cand_res.message)
+            low_msg = cand_res.message.lower()
+            modality_rejected = any(
+                tok in low_msg for tok in ("image", "modality", "mime", "vision", "not support", "unsupported")
+            )
+            fallback_failures.append(f"{candidate} (HTTP 400)")
+            if modality_rejected:
+                continue
             raise ValueError(
                 f"Vision request was rejected by discovered Gemini model '{candidate}' "
-                f"(HTTP 400: {last_rejected[1]})."
+                f"(HTTP 400, path={_sanitized_url_path(cand_res.url)}): {cand_res.message}"
             )
 
-    if last_rejected is not None:
+        fallback_failures.append(f"{candidate} (HTTP {cand_res.status_code} x{cand_res.attempts})")
+        if (
+            cand_res.category == "transient"
+            and cand_res.status_code == 429
+            and _is_project_wide_quota_error(cand_res.resp, cand_res.message)
+        ):
+            break
+
+    if last_rejected is not None and len(fallback_failures) == 1:
         raise ValueError(
             f"Vision request was rejected by discovered Gemini model '{last_rejected[0]}' "
-            f"(HTTP 400: {last_rejected[1]})."
+            f"(HTTP 400): {last_rejected[1]}"
         )
 
     raise ValueError(
-        f"Gemini model '{primary_model}' is invalid or unavailable (HTTP 404), and discovered "
-        f"model(s) {', '.join(discovered_404_models) or 'none'} also returned HTTP 404 ({last_404_msg})."
+        f"Gemini Vision unavailable: {primary_model} returned HTTP {primary_res.status_code} "
+        f"after {primary_res.attempts} attempt(s) (path={primary_path}, detail={primary_res.message}); "
+        f"compatible fallback models also unavailable ({', '.join(fallback_failures)})."
     )
 
 
@@ -1899,6 +2213,7 @@ def _verify_single_image_page(
     original_musicxml: str | None = None,
     session_state: _GeminiSessionState,
     api_key: str,
+    retry_policy: _GeminiRetryPolicy | None = None,
     page_confidences: list[float],
     ai_findings: list[OmrFinding],
     page_errors: list[str],
@@ -1919,6 +2234,7 @@ def _verify_single_image_page(
             prompt_text=prompt_text,
             mime_type="image/png",
             payload_bytes=img_path.read_bytes(),
+            retry_policy=retry_policy,
         )
         session_state.active_model = resolved_model
         raw_conf = parsed.get("page_confidence")
@@ -1950,6 +2266,7 @@ def _verify_via_direct_pdf_fallback(
     session_state: _GeminiSessionState,
     api_key: str,
     timeout_sec: float,
+    retry_policy: _GeminiRetryPolicy | None = None,
     client_cls: Any,
     can_revert: bool,
     applied_finding_ids: list[str] | None,
@@ -2048,6 +2365,7 @@ def _verify_via_direct_pdf_fallback(
                             original_musicxml=musicxml,
                             session_state=session_state,
                             api_key=api_key,
+                            retry_policy=retry_policy,
                             page_confidences=page_confidences,
                             ai_findings=ai_findings,
                             page_errors=page_errors,
@@ -2115,6 +2433,7 @@ def _verify_via_direct_pdf_fallback(
                             prompt_text=prompt_text,
                             mime_type="application/pdf",
                             payload_bytes=raw_bytes,
+                            retry_policy=retry_policy,
                         )
                         session_state.active_model = used_m
                         conf_by_page: dict[int, float] = {}
@@ -2246,6 +2565,8 @@ def verify_omr_with_gemini_vision(
     can_revert: bool = False,
     applied_finding_ids: list[str] | None = None,
     http_client_factory: Any = None,
+    sleep_fn: Callable[[float], None] | None = None,
+    jitter_fn: Callable[[float, float], float] | None = None,
 ) -> OmrVerificationReport:
     """Run structural validation + Gemini Vision OMR verification over ordered source sheet pages."""
     from app.notation.omr import OMRError
@@ -2279,6 +2600,14 @@ def verify_omr_with_gemini_vision(
         )
 
     session_state = _GeminiSessionState(active_model=_normalize_gemini_model_name(cfg.GEMINI_VISION_MODEL))
+    retry_policy = _GeminiRetryPolicy(
+        thinking_level=normalize_gemini_thinking_level(getattr(cfg, "GEMINI_THINKING_LEVEL", DEFAULT_GEMINI_THINKING_LEVEL)),
+        max_retries=max(0, int(getattr(cfg, "GEMINI_MAX_RETRIES", 2))),
+        max_wait_seconds=max(0.0, float(getattr(cfg, "GEMINI_RETRY_MAX_WAIT_SECONDS", 15.0))),
+        jitter_max_seconds=max(0.0, float(getattr(cfg, "GEMINI_RETRY_JITTER_MAX_SECONDS", 0.5))),
+        sleep_fn=sleep_fn or time.sleep,
+        jitter_fn=jitter_fn or random.uniform,
+    )
     timeout_sec = float(cfg.GEMINI_API_TIMEOUT_SECONDS or 45.0)
     client_cls = http_client_factory or httpx.Client
 
@@ -2299,6 +2628,7 @@ def verify_omr_with_gemini_vision(
                     session_state=session_state,
                     api_key=api_key,
                     timeout_sec=timeout_sec,
+                    retry_policy=retry_policy,
                     client_cls=client_cls,
                     can_revert=can_revert,
                     applied_finding_ids=applied_finding_ids,
@@ -2365,6 +2695,7 @@ def verify_omr_with_gemini_vision(
                         original_musicxml=musicxml,
                         session_state=session_state,
                         api_key=api_key,
+                        retry_policy=retry_policy,
                         page_confidences=page_confidences,
                         ai_findings=ai_findings,
                         page_errors=page_errors,
