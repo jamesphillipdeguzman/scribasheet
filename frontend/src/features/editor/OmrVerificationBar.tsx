@@ -49,6 +49,13 @@ function formatMeasureList(measures: number[]): string {
   return unique.length > 6 ? `m.${shown} (+${unique.length - 6})` : `m.${shown}`;
 }
 
+function isStructuralRhythmFinding(f: OmrFinding): boolean {
+  return (
+    f.source === "structural" &&
+    (f.category === "rhythm_overflow" || f.category === "rhythm_underflow")
+  );
+}
+
 function isActionableFinding(f: OmrFinding, appliedSet: Set<string>, dismissed?: Set<string>): boolean {
   if (appliedSet.has(f.id) || dismissed?.has(f.id)) return false;
   return (
@@ -59,9 +66,39 @@ function isActionableFinding(f: OmrFinding, appliedSet: Set<string>, dismissed?:
   );
 }
 
-function isManualReviewAiFinding(f: OmrFinding, appliedSet: Set<string>, dismissed?: Set<string>): boolean {
-  if (f.source !== "ai_vision" || appliedSet.has(f.id) || dismissed?.has(f.id)) return false;
-  return f.status === "uncertain" || f.status === "manual_review" || f.proposed_fix?.validated === false;
+function isFallbackOrigin(f: OmrFinding): boolean {
+  return f.source === "deterministic_fallback" || f.proposed_fix?.origin === "deterministic_fallback";
+}
+
+function computeUnresolvedMeasures(
+  findings: OmrFinding[],
+  appliedSet: Set<string>,
+  dismissed?: Set<string>,
+): number[] {
+  const active = findings.filter((f) => !appliedSet.has(f.id) && !dismissed?.has(f.id));
+  const coveredMeasures = new Set(
+    active
+      .filter((f) => isActionableFinding(f, appliedSet, dismissed) && f.proposed_fix?.action === "replace_measure")
+      .map((f) => `${f.part_id ?? ""}#${f.measure}`),
+  );
+  const coveredWildcardMeasures = new Set(
+    active
+      .filter((f) => isActionableFinding(f, appliedSet, dismissed) && f.proposed_fix?.action === "replace_measure")
+      .map((f) => f.measure),
+  );
+  const unresolved = new Set<number>();
+  for (const f of active) {
+    if (f.measure <= 0) continue;
+    const isCovered =
+      coveredMeasures.has(`${f.part_id ?? ""}#${f.measure}`) ||
+      (!f.part_id && coveredWildcardMeasures.has(f.measure));
+    const explicitlyUnresolved =
+      f.status === "uncertain" || f.status === "manual_review" || f.proposed_fix?.validated === false;
+    if ((explicitlyUnresolved || isStructuralRhythmFinding(f)) && !isCovered) {
+      unresolved.add(f.measure);
+    }
+  }
+  return Array.from(unresolved).sort((a, b) => a - b);
 }
 
 export function OmrVerificationBar({
@@ -157,6 +194,35 @@ export function OmrVerificationBar({
     return visibleFindings.filter((f) => isActionableFinding(f, appliedSet, dismissedIds));
   }, [dismissedIds, report?.applied_finding_ids, visibleFindings]);
 
+  const visualFindings = useMemo(
+    () => visibleFindings.filter((f) => f.source === "ai_vision"),
+    [visibleFindings],
+  );
+
+  const structuralRhythmFindings = useMemo(
+    () => visibleFindings.filter((f) => isStructuralRhythmFinding(f)),
+    [visibleFindings],
+  );
+
+  const geminiProposals = useMemo(
+    () => actionableFindings.filter((f) => !isFallbackOrigin(f)),
+    [actionableFindings],
+  );
+
+  const fallbackProposals = useMemo(
+    () => actionableFindings.filter((f) => isFallbackOrigin(f)),
+    [actionableFindings],
+  );
+
+  const unresolvedMeasures = useMemo(() => {
+    const appliedSet = new Set(report?.applied_finding_ids || []);
+    const computed = computeUnresolvedMeasures(report?.findings || [], appliedSet, dismissedIds);
+    if (computed.length > 0) return computed;
+    return Array.from(new Set((report?.unresolved_measures || []).filter((m) => m > 0))).sort(
+      (a, b) => a - b,
+    );
+  }, [dismissedIds, report?.applied_finding_ids, report?.findings, report?.unresolved_measures]);
+
   const actionableMeasureCount = useMemo(
     () => new Set(actionableFindings.map((f) => f.measure)).size,
     [actionableFindings],
@@ -165,6 +231,11 @@ export function OmrVerificationBar({
   const actionableMeasuresLabel = useMemo(
     () => formatMeasureList(actionableFindings.map((f) => f.measure)),
     [actionableFindings],
+  );
+
+  const unresolvedMeasuresLabel = useMemo(
+    () => formatMeasureList(unresolvedMeasures),
+    [unresolvedMeasures],
   );
 
   const handleRunVisionVerify = async () => {
@@ -176,12 +247,13 @@ export function OmrVerificationBar({
       setStatusData(res);
       setExpanded(true);
       const appliedSet = new Set(res.verification.applied_finding_ids || []);
-      const validFindings = (res.verification.findings || []).filter((f) =>
-        isActionableFinding(f, appliedSet),
-      );
-      const manualFindings = (res.verification.findings || []).filter((f) =>
-        isManualReviewAiFinding(f, appliedSet),
-      );
+      const activeFindings = (res.verification.findings || []).filter((f) => !appliedSet.has(f.id));
+      const validFindings = activeFindings.filter((f) => isActionableFinding(f, appliedSet));
+      const validFallbackCount = validFindings.filter((f) => isFallbackOrigin(f)).length;
+      const validGeminiCount = validFindings.length - validFallbackCount;
+      const visualCount = activeFindings.filter((f) => f.source === "ai_vision").length;
+      const structuralRhythmCount = activeFindings.filter((f) => isStructuralRhythmFinding(f)).length;
+      const unresolvedList = computeUnresolvedMeasures(res.verification.findings || [], appliedSet);
       const fixIds = validFindings.map((f) => f.id);
       setSelectedFindingIds(new Set(fixIds));
       if (res.verification.score_status === "ai_unavailable" || res.verification.score_status === "ai_failed") {
@@ -190,25 +262,31 @@ export function OmrVerificationBar({
             "AI Vision verification is currently unavailable.",
         );
       } else if (res.verification.ai_verified) {
-        const aiCount = res.verification.findings.filter((f) => f.source === "ai_vision").length;
         const confirmedCount = validFindings.length;
         const validLabel = formatMeasureList(validFindings.map((f) => f.measure));
-        const manualLabel = formatMeasureList(manualFindings.map((f) => f.measure));
-        if (confirmedCount > 0 && manualFindings.length > 0) {
+        const unresolvedLabel = formatMeasureList(unresolvedList);
+        const proposalBreakdown =
+          validGeminiCount > 0 && validFallbackCount > 0
+            ? `${validGeminiCount} Gemini + ${validFallbackCount} fallback`
+            : validFallbackCount > 0
+              ? `${validFallbackCount} deterministic fallback`
+              : `${confirmedCount} AI Vision`;
+        if (confirmedCount > 0 && unresolvedList.length > 0) {
           setActionNotice(
-            `AI Vision verified ${aiCount} finding(s): ${confirmedCount} validated repair proposal(s) (${validLabel}); ${manualFindings.length} flagged for manual review (${manualLabel}).`,
+            `Found ${structuralRhythmCount} structural rhythm issue(s) and ${visualCount} visual finding(s): ${confirmedCount} validated repair proposal(s) (${proposalBreakdown}: ${validLabel}); ${unresolvedList.length} measure(s) require manual review (${unresolvedLabel}).`,
           );
         } else if (confirmedCount > 0) {
           setActionNotice(
-            `AI Vision verified ${aiCount} finding(s) with ${confirmedCount} validated repair proposal(s) (${validLabel}). Review before applying.`,
+            `AI Vision verified ${visualCount} visual finding(s) (${structuralRhythmCount} structural rhythm): ${confirmedCount} validated repair proposal(s) (${proposalBreakdown}: ${validLabel}). Review before applying.`,
           );
-        } else if (manualFindings.length > 0) {
+        } else if (unresolvedList.length > 0 || structuralRhythmCount > 0) {
+          const targetMeasures = unresolvedLabel || formatMeasureList(res.verification.flagged_measures || []);
           setActionNotice(
-            `AI Vision verified ${aiCount} finding(s), but no repairable measures passed validation (${manualFindings.length} require manual review: ${manualLabel}).`,
+            `Inspected ${structuralRhythmCount} structural rhythm error(s) (${targetMeasures || "flagged bars"}) and ${visualCount} visual finding(s), but no safe automatic measure patch could be validated — inspect unresolved measures for manual review.`,
           );
         } else {
           setActionNotice(
-            `AI Vision verified ${aiCount} finding(s). No repairable measures were found.`,
+            `AI Vision verified ${visualCount} finding(s). No repairable measures were found.`,
           );
         }
       }
@@ -262,16 +340,18 @@ export function OmrVerificationBar({
           .map((id) => measureByFindingId.get(id))
           .filter((m): m is number => typeof m === "number"),
       );
-      const remainingManual = (res.verification.findings || []).filter((f) =>
-        isManualReviewAiFinding(f, nextApplied, dismissedIds),
+      const remainingManualMeasures = computeUnresolvedMeasures(
+        res.verification.findings || [],
+        nextApplied,
+        dismissedIds,
       );
-      const remainingManualLabel = formatMeasureList(remainingManual.map((f) => f.measure));
+      const remainingManualLabel = formatMeasureList(remainingManualMeasures);
       setActionNotice(
         `Applied ${res.applied_ids.length} validated correction(s)${appliedMeasuresLabel ? ` (${appliedMeasuresLabel})` : ""} to the canonical score (OMR Match: ${res.verification.omr_match_score}%).${
           res.skipped_ids.length > 0 ? ` (${res.skipped_ids.length} skipped safely.)` : ""
         }${
-          remainingManual.length > 0
-            ? ` ${remainingManual.length} proposal(s) (${remainingManualLabel}) left for manual review.`
+          remainingManualMeasures.length > 0
+            ? ` ${remainingManualMeasures.length} proposal(s) (${remainingManualLabel}) left for manual review.`
             : ""
         }`,
       );
@@ -323,6 +403,10 @@ export function OmrVerificationBar({
 
   const matchPct = report?.omr_match_score ?? 0;
   const aiVerified = Boolean(report?.ai_verified);
+  const hasOutstandingRhythmIssues =
+    report?.score_status === "needs_review" ||
+    structuralRhythmFindings.length > 0 ||
+    (report?.structural_rhythm_finding_count ?? 0) > 0;
   const sourceAvailable = statusData?.source_available ?? report?.source_available ?? false;
 
   return (
@@ -343,7 +427,7 @@ export function OmrVerificationBar({
             <ShieldCheck className="h-3.5 w-3.5 shrink-0" />
             <span>OMR Match: {matchPct}%</span>
             <span className="opacity-80 font-normal">
-              ({aiVerified ? "AI Verified" : "Structural Check"})
+              ({hasOutstandingRhythmIssues && aiVerified ? "Needs Repair" : aiVerified ? "AI Verified" : "Structural Check"})
             </span>
             {expanded ? <ChevronUp className="h-3 w-3" /> : <ChevronDown className="h-3 w-3" />}
           </button>
@@ -520,6 +604,31 @@ export function OmrVerificationBar({
             </div>
           </div>
 
+          {(aiVerified || structuralRhythmFindings.length > 0 || actionableFindings.length > 0) && (
+            <div
+              data-testid="omr-status-breakdown"
+              className="flex flex-wrap items-center gap-1.5 text-[10px]"
+            >
+              <span className="rounded border border-amber-300/70 bg-amber-50 px-2 py-0.5 font-medium text-amber-900 dark:border-amber-500/40 dark:bg-amber-500/15 dark:text-amber-200">
+                Structural Rhythm: {structuralRhythmFindings.length}
+              </span>
+              <span className="rounded border border-violet-300/70 bg-violet-50 px-2 py-0.5 font-medium text-violet-900 dark:border-violet-500/40 dark:bg-violet-500/15 dark:text-violet-200">
+                AI Visual: {visualFindings.length}
+              </span>
+              <span className="rounded border border-emerald-300/70 bg-emerald-50 px-2 py-0.5 font-medium text-emerald-900 dark:border-emerald-500/40 dark:bg-emerald-500/15 dark:text-emerald-200">
+                Confirmed Patches: {actionableFindings.length} (Gemini: {geminiProposals.length}, Fallback: {fallbackProposals.length})
+              </span>
+              {unresolvedMeasuresLabel && (
+                <span
+                  data-testid="omr-unresolved-measures"
+                  className="rounded border border-red-300/70 bg-red-50 px-2 py-0.5 font-medium text-red-900 dark:border-red-500/40 dark:bg-red-500/15 dark:text-red-200"
+                >
+                  Unresolved (Manual Review): {unresolvedMeasuresLabel}
+                </span>
+              )}
+            </div>
+          )}
+
           <p className="text-[11px] text-stone-600 dark:text-[#A1A1AA]">
             {report.formula_note}
             {!sourceAvailable && report.source_message ? ` — ${report.source_message}` : ""}
@@ -527,7 +636,9 @@ export function OmrVerificationBar({
 
           {visibleFindings.length === 0 ? (
             <div className="text-[11px] text-emerald-700 dark:text-emerald-300">
-              No unresolved OMR structural or visual discrepancies flagged.
+              {unresolvedMeasuresLabel
+                ? `Structural rhythm issues remain unresolved (${unresolvedMeasuresLabel}); manual review required.`
+                : "No unresolved OMR structural or visual discrepancies flagged."}
             </div>
           ) : (
             <div className="space-y-1.5 max-h-60 overflow-y-auto pr-1">
@@ -539,6 +650,7 @@ export function OmrVerificationBar({
                   !isUncertain &&
                   !isManualReview &&
                   f.proposed_fix?.validated !== false;
+                const isFallback = isFallbackOrigin(f);
                 const checked = selectedFindingIds.has(f.id);
                 return (
                   <div
@@ -576,6 +688,13 @@ export function OmrVerificationBar({
                           <span>m.{f.measure}</span>
                           {f.part_id && <span className="opacity-70">({f.part_id})</span>}
                           <span className="opacity-70">[{f.category}]</span>
+                          <span className="rounded bg-stone-100 px-1.5 py-0.5 text-[9px] font-medium text-stone-700 dark:bg-white/10 dark:text-slate-300">
+                            {isFallback
+                              ? "Deterministic Fallback"
+                              : f.source === "ai_vision"
+                                ? "AI Vision"
+                                : "Structural"}
+                          </span>
                           {hasValidFix && (
                             <span className="rounded bg-emerald-100 px-1.5 py-0.5 text-[9px] font-semibold text-emerald-900 dark:bg-emerald-500/20 dark:text-emerald-200">
                               Confirmed Fix: {f.proposed_fix?.action}

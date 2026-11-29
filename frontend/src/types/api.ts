@@ -335,6 +335,7 @@ export interface ArchiveValidationPreview {
 
 export interface OmrProposedFix {
   action: "set_accidental" | "set_pitch" | "add_tie" | "add_fingering" | "add_pedal" | "replace_measure";
+  origin?: "gemini_vision" | "deterministic_fallback";
   part_id?: string | null;
   measure: number;
   staff?: number | null;
@@ -352,7 +353,7 @@ export interface OmrProposedFix {
 
 export interface OmrFinding {
   id: string;
-  source: "structural" | "ai_vision";
+  source: "structural" | "ai_vision" | "deterministic_fallback";
   page?: number | null;
   measure: number;
   part_id?: string | null;
@@ -369,7 +370,7 @@ export interface OmrFinding {
 
 export interface OmrVerificationReport {
   omr_match_score: number;
-  score_status: "preliminary" | "verified" | "ai_unavailable" | "ai_failed";
+  score_status: "preliminary" | "verified" | "needs_review" | "ai_unavailable" | "ai_failed";
   structural_score: number;
   rhythm_validity_score: number;
   structural_consistency_score: number;
@@ -382,6 +383,12 @@ export interface OmrVerificationReport {
   valid_rhythm_measures: number;
   flagged_measures: number[];
   findings: OmrFinding[];
+  visual_finding_count?: number;
+  structural_rhythm_finding_count?: number;
+  gemini_proposal_count?: number;
+  fallback_proposal_count?: number;
+  confirmed_patch_count?: number;
+  unresolved_measures?: number[];
   content_hash: string;
   verified_at?: string | null;
   model_used?: string | null;

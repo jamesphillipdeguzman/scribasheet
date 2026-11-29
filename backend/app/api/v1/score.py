@@ -913,11 +913,16 @@ def run_omr_vision_verification(
     cfg = get_settings()
 
     # Reuse cached AI Vision report if MusicXML unchanged and not forcing re-verify
+    # (bypass legacy cached reports marked "verified" despite remaining structural rhythm errors).
     stored_raw = analysis.get("omr_verification")
     if not payload.force and isinstance(stored_raw, dict):
         try:
             cached = OmrVerificationReport.model_validate(stored_raw)
-            if cached.ai_verified and cached.content_hash == current_hash:
+            has_unreconciled_rhythm = cached.score_status == "verified" and any(
+                f.source == "structural" and f.category in ("rhythm_overflow", "rhythm_underflow")
+                for f in cached.findings
+            )
+            if cached.ai_verified and cached.content_hash == current_hash and not has_unreconciled_rhythm:
                 refreshed = cached.model_copy(
                     update={
                         "source_available": len(source_assets) > 0,
