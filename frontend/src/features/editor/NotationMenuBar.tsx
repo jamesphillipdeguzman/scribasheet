@@ -749,6 +749,40 @@ export function NotationMenuBar({
           </div>
         )}
 
+        {canSwitchEngine && onEngineChange && (
+          <div
+            role="group"
+            aria-label="Sheet music engine"
+            data-testid="toolbar-engine-switcher"
+            className="inline-flex rounded-lg border border-stone-300 bg-stone-200/80 p-0.5 text-[11px] dark:border-[#27273A] dark:bg-[#09090F]"
+          >
+            <button
+              type="button"
+              aria-pressed={engine === "alphatab"}
+              onClick={() => onEngineChange("alphatab")}
+              className={`rounded-md px-2 py-0.5 transition-colors ${
+                engine === "alphatab"
+                  ? "bg-violet-600 text-white shadow-sm font-semibold dark:bg-[#8B5CF6] dark:text-[#F5F3FF] dark:font-medium"
+                  : "text-stone-700 hover:text-stone-950 hover:bg-white/60 font-medium dark:text-[#A1A1AA] dark:hover:text-[#F5F3FF] dark:hover:bg-transparent"
+              }`}
+            >
+              AlphaTab
+            </button>
+            <button
+              type="button"
+              aria-pressed={engine === "osmd"}
+              onClick={() => onEngineChange("osmd")}
+              className={`rounded-md px-2 py-0.5 transition-colors ${
+                engine === "osmd"
+                  ? "bg-violet-600 text-white shadow-sm font-semibold dark:bg-[#8B5CF6] dark:text-[#F5F3FF] dark:font-medium"
+                  : "text-stone-700 hover:text-stone-950 hover:bg-white/60 font-medium dark:text-[#A1A1AA] dark:hover:text-[#F5F3FF] dark:hover:bg-transparent"
+              }`}
+            >
+              OSMD
+            </button>
+          </div>
+        )}
+
         {onToggleSidebar && (
           <button
             type="button"

@@ -55,9 +55,12 @@ export function computePianoEnvelopeParams(
   };
 }
 
-const MAX_VOICES_PER_BURST_WINDOW = 8;
+const MAX_VOICES_PER_BURST_WINDOW = 12;
 const BURST_WINDOW_SEC = 0.005;
 const STALE_NOTE_TOLERANCE_SEC = 0.08;
+const PLAYBACK_LOOKAHEAD_SEC = 0.15;
+const PLAYBACK_SCHEDULER_INTERVAL_MS = 25;
+const UI_POSITION_EMIT_INTERVAL_MS = 100;
 
 export class MidiSynthesizer {
   private ctx: AudioContext | null = null;
@@ -75,9 +78,9 @@ export class MidiSynthesizer {
     number,
     { inst: Soundfont; loaded: boolean; failed: boolean; loadPromise: Promise<boolean> }
   >();
-  private activeOscs: Set<{ stop: () => void }> = new Set();
+  private activePlaybackHandles: Set<{ stop: () => void }> = new Set();
   private activeAuditionHandles: Set<{ stop: () => void }> = new Set();
-  private lastTriggeredHandle: { stop: () => void } | null = null;
+  private activeSustainedHandles: Set<{ stop: () => void }> = new Set();
   private sustainedVoices: Map<number, { release: () => void }> = new Map();
   private wakeScheduledForCtx = new WeakSet<AudioContext>();
   private sustainPedalDown = false;
@@ -85,6 +88,8 @@ export class MidiSynthesizer {
   private lastLiveScheduleMs: number | null = null;
   private lastAudioContextLatencyHint: string | null = null;
   private rafId: number | null = null;
+  private schedulerTimerId: number | null = null;
+  private lastUiPositionEmitMs = 0;
   private isPlaying = false;
   private startPerfMs = 0;
   private startOffsetSec = 0;
@@ -96,6 +101,7 @@ export class MidiSynthesizer {
   private lastBeatTick = -1;
   private startToken = 0;
   private auditionSequenceId = 0;
+  private pendingVoiceKind: "playback" | "audition" | "one-shot" = "one-shot";
   private activeOnPosition: ((sec: number) => void) | null = null;
   private sessionAllowPianoSampler = true;
   private sessionAllowSfSamplers = new Set<number>();
@@ -502,18 +508,12 @@ export class MidiSynthesizer {
         this.stopActiveAuditionVoices();
         for (const midi of uniquePitches) {
           try {
-            this.lastTriggeredHandle = null;
+            this.pendingVoiceKind = "audition";
             this.triggerNote(midi, durationSec, velocity, volume, 0, program);
-            const handle = this.lastTriggeredHandle;
-            this.lastTriggeredHandle = null;
-            if (handle) {
-              this.activeAuditionHandles.add(handle);
-              window.setTimeout(() => {
-                this.activeAuditionHandles.delete(handle);
-              }, Math.ceil((durationSec + 0.5) * 1000));
-            }
           } catch {
             // Ignore audio preview errors in restricted environments
+          } finally {
+            this.pendingVoiceKind = "one-shot";
           }
         }
       };
@@ -549,7 +549,6 @@ export class MidiSynthesizer {
   private stopActiveAuditionVoices() {
     for (const handle of Array.from(this.activeAuditionHandles)) {
       this.activeAuditionHandles.delete(handle);
-      this.activeOscs.delete(handle);
       try {
         handle.stop();
       } catch {
@@ -564,14 +563,38 @@ export class MidiSynthesizer {
     velocity = 85,
     volume = 0.7,
     startDelaySec = 0,
-    program = 0
+    program = 0,
+    voiceKind?: "playback" | "audition" | "one-shot",
   ): void {
+    const resolvedKind = voiceKind ?? this.pendingVoiceKind;
+    this.triggerVoiceInternal(pitchMidi, durationSec, velocity, volume, startDelaySec, program, resolvedKind);
+  }
+
+  private triggerVoiceInternal(
+    pitchMidi: number,
+    durationSec = 0.35,
+    velocity = 85,
+    volume = 0.7,
+    startDelaySec = 0,
+    program = 0,
+    voiceKind: "playback" | "audition" | "one-shot" = "one-shot",
+  ): { stop: () => void } | null {
     const ctx = this.ensureContext();
     this.ensureSampler(ctx, program);
     const startAt = ctx.currentTime + Math.max(0, startDelaySec);
     const clampedVel = Math.max(1, Math.min(127, Math.round(velocity)));
     const scaledVel = Math.max(1, Math.min(127, Math.round(clampedVel * Math.max(0.1, Math.min(1.4, volume)))));
     const holdSec = Math.max(0.06, durationSec);
+
+    const trackHandle = (handle: { stop: () => void }, cleanupDelayMs: number) => {
+      if (voiceKind === "audition") {
+        this.activeAuditionHandles.add(handle);
+        window.setTimeout(() => this.activeAuditionHandles.delete(handle), cleanupDelayMs);
+      } else {
+        this.activePlaybackHandles.add(handle);
+        window.setTimeout(() => this.activePlaybackHandles.delete(handle), cleanupDelayMs);
+      }
+    };
 
     const allowPiano = !this.isPlaying || this.sessionAllowPianoSampler;
     if (program === 0 && allowPiano && this.pianoSampler && this.pianoLoaded) {
@@ -582,10 +605,8 @@ export class MidiSynthesizer {
         duration: holdSec,
       });
       const handle = { stop: () => { try { stopFn(); } catch { /* ignore */ } } };
-      this.activeOscs.add(handle);
-      this.lastTriggeredHandle = handle;
-      window.setTimeout(() => this.activeOscs.delete(handle), Math.ceil((startDelaySec + holdSec + 0.5) * 1000));
-      return;
+      trackHandle(handle, Math.ceil((startDelaySec + holdSec + 0.5) * 1000));
+      return handle;
     }
 
     const sfEntry = this.sfSamplers.get(program);
@@ -598,10 +619,8 @@ export class MidiSynthesizer {
         duration: holdSec,
       });
       const handle = { stop: () => { try { stopFn(); } catch { /* ignore */ } } };
-      this.activeOscs.add(handle);
-      this.lastTriggeredHandle = handle;
-      window.setTimeout(() => this.activeOscs.delete(handle), Math.ceil((startDelaySec + holdSec + 0.5) * 1000));
-      return;
+      trackHandle(handle, Math.ceil((startDelaySec + holdSec + 0.5) * 1000));
+      return handle;
     }
 
     const freq = midiToFreq(pitchMidi);
@@ -669,12 +688,16 @@ export class MidiSynthesizer {
         }
       },
     };
-    this.activeOscs.add(handle);
-    this.lastTriggeredHandle = handle;
+    if (voiceKind === "audition") {
+      this.activeAuditionHandles.add(handle);
+    } else {
+      this.activePlaybackHandles.add(handle);
+    }
     osc1.onended = () => {
-      this.activeOscs.delete(handle);
+      this.activePlaybackHandles.delete(handle);
       this.activeAuditionHandles.delete(handle);
     };
+    return handle;
   }
 
   private releaseSustainedVoiceImmediate(pitchMidi: number) {
@@ -706,10 +729,10 @@ export class MidiSynthesizer {
         this.lastLiveScheduleMs = Math.max(0, performance.now() - scheduleStartMs);
       }
       const handle = { stop: () => { try { stopSampler(); } catch { /* ignore */ } } };
-      this.activeOscs.add(handle);
+      this.activeSustainedHandles.add(handle);
       this.sustainedVoices.set(pitchMidi, {
         release: () => {
-          this.activeOscs.delete(handle);
+          this.activeSustainedHandles.delete(handle);
           handle.stop();
         },
       });
@@ -778,8 +801,8 @@ export class MidiSynthesizer {
       }
     };
     const handle = { stop: stopAll };
-    this.activeOscs.add(handle);
-    osc1.onended = () => this.activeOscs.delete(handle);
+    this.activeSustainedHandles.add(handle);
+    osc1.onended = () => this.activeSustainedHandles.delete(handle);
 
     this.sustainedVoices.set(pitchMidi, {
       release: () => {
@@ -924,6 +947,7 @@ export class MidiSynthesizer {
       this.nextNoteIndex += 1;
     }
     this.lastScheduledSongTime = options.fromSec;
+    this.lastUiPositionEmitMs = performance.now();
     this.attachVisibilityListener();
     options.onPosition(options.fromSec);
 
@@ -932,33 +956,37 @@ export class MidiSynthesizer {
       options.notes.reduce((m, n) => Math.max(m, n.offset_sec), 0) + 0.35
     );
 
-    const tick = () => {
+    const scheduleTick = () => {
       if (!this.isPlaying) return;
+      const nowPerf = performance.now();
       const rate = options.playbackRate || 1;
-      const elapsedSec = ((performance.now() - this.startPerfMs) / 1000) * rate;
+      const elapsedSec = ((nowPerf - this.startPerfMs) / 1000) * rate;
       let currentSec = this.startOffsetSec + elapsedSec;
 
       if (currentSec >= totalDur) {
         if (options.loop && totalDur > 0.2) {
-          this.startPerfMs = performance.now();
+          this.startPerfMs = nowPerf;
           this.startOffsetSec = 0;
           this.scheduledNotes.clear();
           this.lastBeatTick = -1;
           this.nextNoteIndex = 0;
           this.lastScheduledSongTime = 0;
+          this.lastUiPositionEmitMs = nowPerf;
           currentSec = 0;
+          options.onPosition(0);
         } else {
-          this.stop();
+          this.stopPlaybackOnly();
           options.onPosition(0);
           options.onEnd();
           return;
         }
+      } else if (nowPerf - this.lastUiPositionEmitMs >= UI_POSITION_EMIT_INTERVAL_MS) {
+        this.lastUiPositionEmitMs = nowPerf;
+        options.onPosition(currentSec);
       }
 
-      options.onPosition(currentSec);
-
       const ctxNow = this.ctx ? this.ctx.currentTime : 0;
-      const lookaheadSec = currentSec + 0.05;
+      const lookaheadSec = currentSec + PLAYBACK_LOOKAHEAD_SEC;
       let windowStartAudioTime: number | null = null;
       let voicesInWindow = 0;
 
@@ -1003,29 +1031,49 @@ export class MidiSynthesizer {
         const delay = Math.max(0, audioOffsetSec);
         const prog = options.trackPrograms?.[note.track_index] ?? 0;
         const tVol = options.trackVolumes?.[note.track_index] ?? 1.0;
-        this.triggerNote(note.pitch_midi, dur, note.velocity, options.volume * tVol, delay, prog);
+        this.triggerNote(note.pitch_midi, dur, note.velocity, options.volume * tVol, delay, prog, "playback");
       }
-
-      this.rafId = requestAnimationFrame(tick);
     };
 
-    this.rafId = requestAnimationFrame(tick);
+    scheduleTick();
+    if (typeof window !== "undefined" && typeof window.setInterval === "function") {
+      this.schedulerTimerId = window.setInterval(scheduleTick, PLAYBACK_SCHEDULER_INTERVAL_MS);
+    } else {
+      const rafLoop = () => {
+        if (!this.isPlaying) return;
+        scheduleTick();
+        if (this.isPlaying) {
+          this.rafId = requestAnimationFrame(rafLoop);
+        }
+      };
+      this.rafId = requestAnimationFrame(rafLoop);
+    }
   }
 
   private stopPlaybackOnly() {
     this.isPlaying = false;
     this.activeOnPosition = null;
+    if (this.schedulerTimerId !== null) {
+      window.clearInterval(this.schedulerTimerId);
+      this.schedulerTimerId = null;
+    }
     if (this.rafId !== null) {
       cancelAnimationFrame(this.rafId);
       this.rafId = null;
     }
-    this.activeOscs.forEach((o) => o.stop());
-    this.activeOscs.clear();
+    for (const handle of Array.from(this.activePlaybackHandles)) {
+      this.activePlaybackHandles.delete(handle);
+      try {
+        handle.stop();
+      } catch {
+        // ignore
+      }
+    }
   }
 
   /**
    * Seek seamlessly in-place during active MIDI synthesis without tearing down AudioContext,
-   * samplers, or the rAF scheduler loop.
+   * samplers, or the scheduler loop.
    */
   public seek(toSec: number): boolean {
     const target = Math.max(0, toSec);
@@ -1033,13 +1081,20 @@ export class MidiSynthesizer {
       this.startOffsetSec = target;
       return false;
     }
-    this.activeOscs.forEach((o) => o.stop());
-    this.activeOscs.clear();
+    for (const handle of Array.from(this.activePlaybackHandles)) {
+      this.activePlaybackHandles.delete(handle);
+      try {
+        handle.stop();
+      } catch {
+        // ignore
+      }
+    }
     this.startPerfMs = performance.now();
     this.startOffsetSec = target;
     this.scheduledNotes.clear();
     this.lastBeatTick = -1;
     this.lastScheduledSongTime = target;
+    this.lastUiPositionEmitMs = performance.now();
     this.nextNoteIndex = 0;
     while (
       this.nextNoteIndex < this.activeSortedNotes.length &&
@@ -1065,6 +1120,14 @@ export class MidiSynthesizer {
   public dispose() {
     this.stop();
     this.stopAllSustainedNotes();
+    for (const handle of Array.from(this.activeSustainedHandles)) {
+      this.activeSustainedHandles.delete(handle);
+      try {
+        handle.stop();
+      } catch {
+        // ignore
+      }
+    }
     this.detachVisibilityListener();
     for (const node of [this.dryGain, this.wetGain, this.convolver, this.masterGainBus, this.liveGain, this.compressor]) {
       try {

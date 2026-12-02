@@ -325,6 +325,18 @@ export const SheetMusicViewer = memo(function SheetMusicViewer({
     defaultEditMode || isMidiPlayground ? "osmd" : getInitialNotationEngine(defaultEngine),
   );
   const handleEngineChange = (next: "alphatab" | "osmd") => {
+    if (next === "alphatab") {
+      setEditMode(false);
+      setNoteInputMode(false);
+      setRestInputMode(false);
+      clearSelectedHighlight();
+      selectedTargetRef.current = null;
+      setSelectedTarget(null);
+      setMeasureSelection([], null, null);
+      setInlineChordSession(null);
+      setInlineLyricSession(null);
+      setInlineTempoSession(null);
+    }
     setEngine(next);
     try {
       window.localStorage.setItem(ENGINE_PREF_KEY, next);
@@ -332,36 +344,6 @@ export const SheetMusicViewer = memo(function SheetMusicViewer({
       // ignore storage errors
     }
   };
-  const engineSwitcher = (
-    <div
-      role="group"
-      aria-label="Sheet music engine"
-      className="inline-flex rounded-lg border border-stone-300 bg-stone-200/80 p-0.5 text-[11px] dark:border-[#27273A] dark:bg-[#09090F]"
-    >
-      <button
-        type="button"
-        aria-pressed={engine === "alphatab"}
-        onClick={() => handleEngineChange("alphatab")}
-        className={`rounded-md px-2 py-0.5 transition-colors ${engine === "alphatab"
-          ? "bg-violet-600 text-white shadow-sm font-semibold dark:bg-[#8B5CF6] dark:text-[#F5F3FF] dark:font-medium"
-          : "text-stone-700 hover:text-stone-950 hover:bg-white/60 font-medium dark:text-[#A1A1AA] dark:hover:text-[#F5F3FF] dark:hover:bg-transparent"
-          }`}
-      >
-        AlphaTab
-      </button>
-      <button
-        type="button"
-        aria-pressed={engine === "osmd"}
-        onClick={() => handleEngineChange("osmd")}
-        className={`rounded-md px-2 py-0.5 transition-colors ${engine === "osmd"
-          ? "bg-violet-600 text-white shadow-sm font-semibold dark:bg-[#8B5CF6] dark:text-[#F5F3FF] dark:font-medium"
-          : "text-stone-700 hover:text-stone-950 hover:bg-white/60 font-medium dark:text-[#A1A1AA] dark:hover:text-[#F5F3FF] dark:hover:bg-transparent"
-          }`}
-      >
-        OSMD
-      </button>
-    </div>
-  );
   const scrollContainerRef = useRef<HTMLDivElement>(null);
   const containerRef = useRef<HTMLDivElement>(null);
   const osmdRef = useRef<OpenSheetMusicDisplay | null>(null);
@@ -414,6 +396,9 @@ export const SheetMusicViewer = memo(function SheetMusicViewer({
     height: number;
   }
   const measureRectsRef = useRef<MeasureBoundingRect[]>([]);
+  const measureRectByNumberRef = useRef<Map<number, MeasureBoundingRect>>(new Map());
+  const lastHighlightedSignatureRef = useRef<string>("");
+  const lastIndexedScoreKeyRef = useRef<string>("");
   const chordHitboxesRef = useRef<ChordHitbox[]>([]);
   const lyricHitboxesRef = useRef<LyricHitbox[]>([]);
   const tempoHitboxesRef = useRef<TempoHitbox[]>([]);
@@ -905,6 +890,7 @@ export const SheetMusicViewer = memo(function SheetMusicViewer({
   }, [engine, refreshMeasureGeometryFromDom]);
 
   const clearNoteheadHighlights = () => {
+    lastHighlightedSignatureRef.current = "";
     for (const item of highlightedSvgRef.current) {
       if (item.origFill === null) item.el.removeAttribute("fill");
       else item.el.setAttribute("fill", item.origFill);
@@ -1009,18 +995,25 @@ export const SheetMusicViewer = memo(function SheetMusicViewer({
   const maybeAutoScroll = (geom: PlayheadRect) => {
     const scroller = scrollContainerRef.current;
     if (!scroller || !followCursor || !isPlaying || !geom.visible) return;
-    if (performance.now() < manualScrollPauseUntilRef.current) return;
+    const now = performance.now();
+    if (now < manualScrollPauseUntilRef.current) return;
+
+    const enteredNewSystem = geom.systemIndex !== lastFollowedSystemRef.current;
+    if (!enteredNewSystem && now - programmaticScrollAtRef.current < 300) {
+      return;
+    }
+    const clientHeight = scroller.clientHeight;
+    if (clientHeight <= 0) return;
 
     const viewTop = scroller.scrollTop;
-    const viewBottom = viewTop + scroller.clientHeight;
+    const viewBottom = viewTop + clientHeight;
     const sysTop = geom.top;
     const sysBottom = geom.top + geom.height;
-    const enteredNewSystem = geom.systemIndex !== lastFollowedSystemRef.current;
     const outsideComfortZone = sysTop < viewTop + 16 || sysBottom > viewBottom - 16;
 
-    if ((enteredNewSystem || outsideComfortZone) && scroller.clientHeight > 0) {
+    if (enteredNewSystem || outsideComfortZone) {
       lastFollowedSystemRef.current = geom.systemIndex;
-      programmaticScrollAtRef.current = performance.now();
+      programmaticScrollAtRef.current = now;
       const targetTop = Math.max(0, sysTop - 36);
       if (typeof scroller.scrollTo === "function") {
         scroller.scrollTo({ top: targetTop, behavior: "smooth" });
@@ -1080,6 +1073,40 @@ export const SheetMusicViewer = memo(function SheetMusicViewer({
     return best;
   };
 
+  const { sortedPlaybackNotes, maxPlaybackNoteDurSec } = useMemo(() => {
+    if (notes.length === 0) {
+      return { sortedPlaybackNotes: EMPTY_NOTES, maxPlaybackNoteDurSec: 0 };
+    }
+    const sorted = [...notes].sort((a, b) => a.onset_sec - b.onset_sec);
+    let maxDur = 0;
+    for (const n of sorted) {
+      const d = n.offset_sec - n.onset_sec;
+      if (d > maxDur) maxDur = d;
+    }
+    return { sortedPlaybackNotes: sorted, maxPlaybackNoteDurSec: maxDur };
+  }, [notes]);
+
+  const findSegmentAtSec = (
+    segments: ReturnType<typeof buildMusicXmlTimeline>["segments"],
+    sec: number,
+  ) => {
+    if (segments.length === 0) return undefined;
+    let lo = 0;
+    let hi = segments.length - 1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      const seg = segments[mid];
+      if (sec < seg.secStart - 0.005) {
+        hi = mid - 1;
+      } else if (sec > seg.secEnd + 0.005) {
+        lo = mid + 1;
+      } else {
+        return seg;
+      }
+    }
+    return undefined;
+  };
+
   const syncCursorToSeconds = useCallback(
     (rawSec: number, allowAutoScroll: boolean, force = false) => {
       const osmd = osmdRef.current;
@@ -1094,48 +1121,81 @@ export const SheetMusicViewer = memo(function SheetMusicViewer({
           osmd.cursor.cursorElement.style.pointerEvents = "none";
         }
 
-        // Canonical active notes at `sec` (shared source of truth with MIDI playback)
-        const activeNotes = notes.filter((n) => sec >= n.onset_sec - 0.004 && sec < n.offset_sec);
-        const activeNoteIds = new Set(activeNotes.map((n) => n.id));
+        // Canonical active notes at `sec` via binary-search window (O(log N + active))
+        const activeNoteIds = new Set<string>();
+        if (sortedPlaybackNotes.length > 0) {
+          const minOnset = sec - maxPlaybackNoteDurSec - 0.05;
+          let lo = 0;
+          let hi = sortedPlaybackNotes.length - 1;
+          let firstIdx = sortedPlaybackNotes.length;
+          while (lo <= hi) {
+            const mid = (lo + hi) >> 1;
+            if (sortedPlaybackNotes[mid].onset_sec >= minOnset) {
+              firstIdx = mid;
+              hi = mid - 1;
+            } else {
+              lo = mid + 1;
+            }
+          }
+          for (let i = firstIdx; i < sortedPlaybackNotes.length; i++) {
+            const n = sortedPlaybackNotes[i];
+            if (n.onset_sec > sec + 0.004) break;
+            if (sec < n.offset_sec) {
+              activeNoteIds.add(n.id);
+            }
+          }
+        }
+
         const evIdx = findRenderedEventIndex(renderedEvents, sec);
         const ev0 = evIdx >= 0 ? renderedEvents[evIdx] : renderedEvents[0];
+        const nextSig =
+          activeNoteIds.size > 0
+            ? Array.from(activeNoteIds).join(",")
+            : isPlaying && ev0 && sec < ev0.endSec
+              ? `ev:${evIdx}`
+              : "";
 
-        if (force || sec <= 0.01 || evIdx !== lastSnapshotIdxRef.current || activeNoteIds.size > 0) {
-          clearNoteheadHighlights();
-          if (activeNoteIds.size > 0) {
-            // Highlight all currently sounding SATB noteheads (including sustained notes across beats)
-            const highlightedEls = new Set<Element>();
-            for (const ev of renderedEvents) {
-              if (ev.onsetSec > sec + 0.02) break;
-              if (ev.endSec < sec - 0.02) continue;
-              for (const nh of ev.noteheads) {
-                if (nh.noteId && activeNoteIds.has(nh.noteId) && !highlightedEls.has(nh.svgEl)) {
-                  highlightedEls.add(nh.svgEl);
-                  const track = tracks[nh.trackIndex];
-                  const isMuted =
-                    nh.role !== "other" ? Boolean(satbMutedVoices[nh.role]) : Boolean(track?.muted);
-                  highlightNoteheadElement(nh.svgEl, nh.role, isMuted);
+        if (force || sec <= 0.01 || evIdx !== lastSnapshotIdxRef.current || nextSig !== lastHighlightedSignatureRef.current) {
+          if (nextSig !== lastHighlightedSignatureRef.current || force || sec <= 0.01) {
+            clearNoteheadHighlights();
+            if (activeNoteIds.size > 0) {
+              // Binary search starting event for active sustained noteheads
+              const startEvIdx = Math.max(
+                0,
+                findRenderedEventIndex(renderedEvents, sec - maxPlaybackNoteDurSec - 0.05),
+              );
+              const highlightedEls = new Set<Element>();
+              for (let i = startEvIdx; i < renderedEvents.length; i++) {
+                const ev = renderedEvents[i];
+                if (ev.onsetSec > sec + 0.02) break;
+                if (ev.endSec < sec - 0.02) continue;
+                for (const nh of ev.noteheads) {
+                  if (nh.noteId && activeNoteIds.has(nh.noteId) && !highlightedEls.has(nh.svgEl)) {
+                    highlightedEls.add(nh.svgEl);
+                    const track = tracks[nh.trackIndex];
+                    const isMuted =
+                      nh.role !== "other" ? Boolean(satbMutedVoices[nh.role]) : Boolean(track?.muted);
+                    highlightNoteheadElement(nh.svgEl, nh.role, isMuted);
+                  }
                 }
               }
+            } else if (isPlaying && ev0 && sec < ev0.endSec) {
+              for (const nh of ev0.noteheads) {
+                const track = tracks[nh.trackIndex];
+                const isMuted =
+                  nh.role !== "other" ? Boolean(satbMutedVoices[nh.role]) : Boolean(track?.muted);
+                highlightNoteheadElement(nh.svgEl, nh.role, isMuted);
+              }
             }
-          } else if (isPlaying && ev0 && sec < ev0.endSec) {
-            for (const nh of ev0.noteheads) {
-              const track = tracks[nh.trackIndex];
-              const isMuted =
-                nh.role !== "other" ? Boolean(satbMutedVoices[nh.role]) : Boolean(track?.muted);
-              highlightNoteheadElement(nh.svgEl, nh.role, isMuted);
-            }
+            lastHighlightedSignatureRef.current = nextSig;
           }
           lastSnapshotIdxRef.current = evIdx;
         }
 
-        const activeSeg = timeline.segments.find(
-          (s) => sec >= s.secStart - 0.005 && sec <= s.secEnd + 0.005,
-        );
+        const activeSeg = findSegmentAtSec(timeline.segments, sec);
         const matchingMeasureRect = activeSeg
-          ? measureRectsRef.current.find(
-            (r) => r.measureNumber === activeSeg.measureNumber || r.measureIndex === activeSeg.measureIndex,
-          )
+          ? measureRectByNumberRef.current.get(activeSeg.measureNumber) ??
+            measureRectsRef.current.find((r) => r.measureIndex === activeSeg.measureIndex)
           : undefined;
         const ev0InActiveMeasure =
           !activeSeg ||
@@ -1205,13 +1265,10 @@ export const SheetMusicViewer = memo(function SheetMusicViewer({
       }
 
       if (timeline.segments.length > 0 && measureRectsRef.current.length > 0) {
-        const activeSeg = timeline.segments.find(
-          (s) => sec >= s.secStart - 0.005 && sec <= s.secEnd + 0.005,
-        );
+        const activeSeg = findSegmentAtSec(timeline.segments, sec);
         const matchingMeasureRect = activeSeg
-          ? measureRectsRef.current.find(
-            (r) => r.measureNumber === activeSeg.measureNumber || r.measureIndex === activeSeg.measureIndex,
-          )
+          ? measureRectByNumberRef.current.get(activeSeg.measureNumber) ??
+            measureRectsRef.current.find((r) => r.measureIndex === activeSeg.measureIndex)
           : undefined;
         if (matchingMeasureRect && sec > 0.01) {
           const segDur = Math.max(0.01, activeSeg!.secEnd - activeSeg!.secStart);
@@ -1363,7 +1420,18 @@ export const SheetMusicViewer = memo(function SheetMusicViewer({
         // Ignore OSMD cursor boundary exceptions during re-render
       }
     },
-    [notes, timeline, tempoBpm, tracks, satbMutedVoices, satbSoloVoice, followCursor, isPlaying, playbackSequence],
+    [
+      sortedPlaybackNotes,
+      maxPlaybackNoteDurSec,
+      timeline,
+      tempoBpm,
+      tracks,
+      satbMutedVoices,
+      satbSoloVoice,
+      followCursor,
+      isPlaying,
+      playbackSequence,
+    ],
   );
 
   // Build OSMD iterator timeline & SVG notehead -> XmlNoteTarget map after render
@@ -2125,6 +2193,7 @@ export const SheetMusicViewer = memo(function SheetMusicViewer({
     tempoHitboxesRef.current = newTempoHitboxes;
     staffLineSpacingMapRef.current = newSpacingMap;
     measureRectsRef.current = measureRects;
+    measureRectByNumberRef.current = measureRectByNumber;
     const activeMeasuresSet = new Set(selectedMeasuresRef.current);
     if (activeMeasuresSet.size > 0) {
       setSelectedMeasureRects(
@@ -2337,6 +2406,7 @@ export const SheetMusicViewer = memo(function SheetMusicViewer({
 
         const localTimeline = buildMusicXmlTimeline(enrichedXml, tempoBpm);
         indexRenderedScore(osmd, localTimeline);
+        lastIndexedScoreKeyRef.current = `${timeline.totalWholeNotes}:${timeline.segments.length}:${tempoBpm}:${notes.length}`;
 
         lastCursorWholeRef.current = -1;
         lastSnapshotIdxRef.current = -1;
@@ -2397,6 +2467,9 @@ export const SheetMusicViewer = memo(function SheetMusicViewer({
   // Re-index cursor timeline snapshots if notes or tempo change without re-rendering OSMD SVG
   useEffect(() => {
     if (isRendering || !osmdRef.current) return;
+    const nextKey = `${timeline.totalWholeNotes}:${timeline.segments.length}:${tempoBpm}:${notes.length}`;
+    if (lastIndexedScoreKeyRef.current === nextKey) return;
+    lastIndexedScoreKeyRef.current = nextKey;
     indexRenderedScore(osmdRef.current, timeline);
     syncCursorToSecondsRef.current(playheadSecRef.current, false, true);
   }, [timeline, notes, tempoBpm, isRendering]);
@@ -2566,7 +2639,7 @@ export const SheetMusicViewer = memo(function SheetMusicViewer({
   const activeXmlValue = authoritativeXml ?? resolvedXml ?? musicxml ?? "";
 
   const midiController = useNotationMidiController({
-    isActiveTab,
+    isActiveTab: isActiveTab && engine === "osmd",
     activeXml: activeXmlValue,
     tempoBpm,
     timeSignature,
@@ -3239,7 +3312,7 @@ export const SheetMusicViewer = memo(function SheetMusicViewer({
         setZoom((z) => Math.max(0.5, Number((z - 0.1).toFixed(1))));
         return;
       }
-      if (!editMode || !currentXml) return;
+      if (engine !== "osmd" || !editMode || !currentXml) return;
       if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && lower === "c") {
         const winSel = window.getSelection?.()?.toString();
         if (!winSel && (selectedTargetRef.current || selectedMeasureNumberRef.current !== null)) {
@@ -4500,16 +4573,28 @@ export const SheetMusicViewer = memo(function SheetMusicViewer({
   const effectivePickupBeats =
     workspaceConfig?.pickupBeats ?? effectiveScoreStructure?.pickupBeatsInUnit ?? 1;
 
+  const isOsmdEngine = engine === "osmd";
+  const canEditScore = Boolean(onMusicXmlChange);
+  const effectiveEditMode = isOsmdEngine && editMode;
+
   const commonMenuBarProps = {
     sidebarOpen,
     onToggleSidebar: () => setSidebarOpen((v) => !v),
     onOpenSidebarSection: handleOpenSidebarSection,
-    canEdit: Boolean(onMusicXmlChange),
-    editMode,
+    canEdit: canEditScore,
+    editMode: effectiveEditMode,
     isPlaying,
     onTogglePlay,
     onStopPlay,
     onToggleEditMode: () => {
+      if (!isOsmdEngine) {
+        if (isPlaying) {
+          onTogglePlay?.();
+        }
+        handleEngineChange("osmd");
+        setEditMode(true);
+        return;
+      }
       if (!editMode && isPlaying) {
         onTogglePlay?.();
       }
@@ -4576,54 +4661,60 @@ export const SheetMusicViewer = memo(function SheetMusicViewer({
     canSwitchEngine: true,
     engine,
     onEngineChange: handleEngineChange,
-    noteInputActive: noteInputMode,
-    onToggleNoteInput: onMusicXmlChange
-      ? () => {
-        if (!editMode) setEditMode(true);
-        setNoteInputMode((v) => !v);
-      }
-      : undefined,
-    onAddMeasure: onMusicXmlChange
-      ? () => {
-        if (!editMode) setEditMode(true);
-        const nextXml = addMeasureToAllParts(activeXml, selectedTarget?.measureNumber);
-        if (nextXml) applyXmlEdit(nextXml);
-      }
-      : undefined,
-    onAddChordSymbol: onMusicXmlChange ? () => openChordEditor() : undefined,
-    onAddLyrics: onMusicXmlChange ? () => openLyricEditor() : undefined,
-    onAddTempoMarking: onMusicXmlChange ? handleAddTempoMarking : undefined,
+    noteInputActive: isOsmdEngine && noteInputMode,
+    onToggleNoteInput:
+      isOsmdEngine && onMusicXmlChange
+        ? () => {
+            if (!editMode) setEditMode(true);
+            setNoteInputMode((v) => !v);
+          }
+        : undefined,
+    onAddMeasure:
+      isOsmdEngine && onMusicXmlChange
+        ? () => {
+            if (!editMode) setEditMode(true);
+            const nextXml = addMeasureToAllParts(activeXml, selectedTarget?.measureNumber);
+            if (nextXml) applyXmlEdit(nextXml);
+          }
+        : undefined,
+    onAddChordSymbol: isOsmdEngine && onMusicXmlChange ? () => openChordEditor() : undefined,
+    onAddLyrics: isOsmdEngine && onMusicXmlChange ? () => openLyricEditor() : undefined,
+    onAddTempoMarking: isOsmdEngine && onMusicXmlChange ? handleAddTempoMarking : undefined,
     keyFifths,
     keyMode,
     noteCount: effectiveNoteCount,
-    onApplyKeyChange: onApplyKeySignature,
-    formatAvailable: Boolean(
-      workspaceConfig?.onTimeSignatureChange ||
-      workspaceConfig?.onPickupChange ||
-      workspaceConfig?.onClefModeChange ||
-      onApplyKeySignature,
-    ),
+    onApplyKeyChange: isOsmdEngine ? onApplyKeySignature : undefined,
+    formatAvailable:
+      isOsmdEngine &&
+      Boolean(
+        workspaceConfig?.onTimeSignatureChange ||
+          workspaceConfig?.onPickupChange ||
+          workspaceConfig?.onClefModeChange ||
+          onApplyKeySignature,
+      ),
     midiSupported: midiController.webMidi.isSupported,
     midiConnected: midiController.webMidi.status === "connected",
-    onToggleMidiConnection: onMusicXmlChange
-      ? () => {
-        if (midiController.webMidi.status === "connected") {
-          midiController.disconnectMidi();
-        } else {
-          void midiController.webMidi.connect();
-        }
-      }
-      : undefined,
+    onToggleMidiConnection:
+      isOsmdEngine && onMusicXmlChange
+        ? () => {
+            if (midiController.webMidi.status === "connected") {
+              midiController.disconnectMidi();
+            } else {
+              void midiController.webMidi.connect();
+            }
+          }
+        : undefined,
     micActive: midiController.micActive,
-    onToggleMicInput: onMusicXmlChange
-      ? () => {
-        if (midiController.micActive) {
-          midiController.stopMicInput(false);
-        } else {
-          void midiController.startMicInput();
-        }
-      }
-      : undefined,
+    onToggleMicInput:
+      isOsmdEngine && onMusicXmlChange
+        ? () => {
+            if (midiController.micActive) {
+              midiController.stopMicInput(false);
+            } else {
+              void midiController.startMicInput();
+            }
+          }
+        : undefined,
     hasMetronome: midiController.hasMetronomeControls,
     metronomeEnabled: Boolean(midiController.metronomeSettings?.enabled),
     onToggleMetronome: midiController.hasMetronomeControls
@@ -4657,7 +4748,6 @@ export const SheetMusicViewer = memo(function SheetMusicViewer({
           onSeek={onSeek}
           isFocusMode={isFocusMode}
           onToggleFocusMode={onToggleFocusMode}
-          engineSwitcher={engineSwitcher}
           onPrintPdf={onPrintPdf}
           isPrintingPdf={isPrintingPdf}
           canPrintPdf={canPrintPdf}

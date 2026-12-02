@@ -264,6 +264,7 @@ export function WaveformPlayer({
   }, [isPlaying, sourceMode, metronomeSettings, tempoBpm, playbackRate, timeSignature, metronomeBeatSchedule]);
 
   const playAttemptRef = useRef(0);
+  const pendingMidiLoadRef = useRef(false);
   const prevTempoBpmRef = useRef(tempoBpm);
 
   const startMidiPlayback = async (fromSec: number, opts?: { skipCountIn?: boolean }) => {
@@ -271,8 +272,10 @@ export function WaveformPlayer({
     if (wsRef.current?.isPlaying()) wsRef.current.pause();
 
     if (midiSynth.needsSamplerWait()) {
+      pendingMidiLoadRef.current = true;
       await midiSynth.loaded();
       if (attemptId !== playAttemptRef.current) return;
+      pendingMidiLoadRef.current = false;
     }
 
     const effectiveNotes = playbackNotes && playbackNotes.length > 0 ? playbackNotes : notes;
@@ -360,6 +363,7 @@ export function WaveformPlayer({
 
   const stopAll = () => {
     playAttemptRef.current++;
+    pendingMidiLoadRef.current = false;
     midiSynth.stop();
     if (metronomeEngine.getMode() !== "standalone") {
       metronomeEngine.stop();
@@ -369,7 +373,7 @@ export function WaveformPlayer({
   };
 
   const togglePlay = () => {
-    if (isPlayingRef.current) {
+    if (isPlayingRef.current || pendingMidiLoadRef.current) {
       stopAll();
       return;
     }
