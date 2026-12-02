@@ -6,6 +6,7 @@ import {
   extractAlphaTabGeometry,
   findAlphaTabNoteAtPoint,
   findMeasureRectAtPoint,
+  type AlphaTabCursorSnapshot,
   type AlphaTabNoteHitbox,
 } from "@/features/editor/alphaTabCoordinateUtils";
 import { resolveTrackVoiceRole } from "@/features/editor/cascadeUtils";
@@ -33,7 +34,7 @@ import {
   getMeasureTimeRange,
   resolveScoreSeekSec,
 } from "@/features/editor/musicXmlTimeline";
-import type { PlaybackSequence } from "@/features/editor/playbackSequence";
+import { mapPlaybackSecToPhysicalSec, type PlaybackSequence } from "@/features/editor/playbackSequence";
 import {
   formatPitchLabel,
   type KeyMode,
@@ -189,6 +190,11 @@ export function AlphaTabSheetViewer({
   const savedScrollRef = useRef<{ top: number; left: number } | null>(null);
   const noteHitboxesRef = useRef<AlphaTabNoteHitbox[]>([]);
   const measureRectsRef = useRef<MeasureBoundingRect[]>([]);
+  const cursorSnapshotsRef = useRef<AlphaTabCursorSnapshot[]>([]);
+  const lastFollowedSystemRef = useRef<number>(-1);
+  const manualScrollPauseUntilRef = useRef<number>(0);
+  const programmaticScrollAtRef = useRef<number>(0);
+  const lastSyncedSecRef = useRef<number>(0);
   const suppressNextClickRef = useRef(false);
   const hoveredNoteIdRef = useRef<string | null>(null);
   const activePreviewPitchRef = useRef<number | null>(null);
@@ -245,6 +251,19 @@ export function AlphaTabSheetViewer({
     x: number;
     y: number;
   } | null>(null);
+  const [playheadRect, setPlayheadRect] = useState<{
+    visible: boolean;
+    left: number;
+    top: number;
+    height: number;
+    systemIndex: number;
+  }>({
+    visible: false,
+    left: 0,
+    top: 0,
+    height: 80,
+    systemIndex: 0,
+  });
   const [marqueeRect, setMarqueeRect] = useState<{
     left: number;
     top: number;
@@ -349,18 +368,123 @@ export function AlphaTabSheetViewer({
     );
   }, []);
 
+  const followCursorRef = useRef(followCursor);
+  followCursorRef.current = followCursor;
+
+  const maybeAutoScroll = useCallback((geom: {
+    visible: boolean;
+    top: number;
+    height: number;
+    systemIndex: number;
+  }, force = false) => {
+    const scroller = scrollContainerRef.current;
+    if (!scroller || !followCursorRef.current || !geom.visible) return;
+    if (!isPlayingRef.current && !force) return;
+    const now = performance.now();
+    if (isPlayingRef.current && !force && now < manualScrollPauseUntilRef.current) return;
+
+    const enteredNewSystem = geom.systemIndex !== lastFollowedSystemRef.current;
+    if (!enteredNewSystem && !force && now - programmaticScrollAtRef.current < 300) {
+      return;
+    }
+    const clientHeight = scroller.clientHeight;
+    if (clientHeight <= 0) return;
+
+    const viewTop = scroller.scrollTop;
+    const viewBottom = viewTop + clientHeight;
+    const sysTop = geom.top;
+    const sysBottom = geom.top + geom.height;
+    const outsideComfortZone = sysTop < viewTop + 16 || sysBottom > viewBottom - 16;
+
+    if ((isPlayingRef.current && (enteredNewSystem || outsideComfortZone)) || (force && outsideComfortZone)) {
+      lastFollowedSystemRef.current = geom.systemIndex;
+      programmaticScrollAtRef.current = now;
+      const targetTop = Math.max(0, sysTop - 36);
+      if (typeof scroller.scrollTo === "function") {
+        scroller.scrollTo({ top: targetTop, behavior: "smooth" });
+      } else {
+        scroller.scrollTop = targetTop;
+      }
+    }
+  }, []);
+
+  const syncCursorToSeconds = useCallback((sec: number, forceScroll = false) => {
+    const snaps = cursorSnapshotsRef.current;
+    if (snaps.length === 0) {
+      setPlayheadRect((prev) => (prev.visible ? { ...prev, visible: false } : prev));
+      return;
+    }
+
+    let scoreSec = Math.max(0, sec);
+    const seq = playbackSequenceRef.current;
+    if (seq && seq.visits.length > 0) {
+      scoreSec = mapPlaybackSecToPhysicalSec(seq, scoreSec).physicalSec;
+    }
+
+    // Binary search for last snapshot with snap.sec <= scoreSec
+    let lo = 0;
+    let hi = snaps.length - 1;
+    while (lo < hi) {
+      const mid = (lo + hi + 1) >> 1;
+      if (snaps[mid].sec <= scoreSec + 1e-4) {
+        lo = mid;
+      } else {
+        hi = mid - 1;
+      }
+    }
+    const base = snaps[lo];
+    const next = lo + 1 < snaps.length && snaps[lo + 1].systemIndex === base.systemIndex
+      ? snaps[lo + 1]
+      : null;
+
+    let left = base.left;
+    if (next && next.sec > base.sec + 1e-4) {
+      const ratio = Math.max(0, Math.min(1, (scoreSec - base.sec) / (next.sec - base.sec)));
+      left = base.left + (next.left - base.left) * ratio;
+    }
+
+    const geom = {
+      visible: true,
+      left,
+      top: base.top,
+      height: base.height,
+      systemIndex: base.systemIndex,
+    };
+
+    setPlayheadRect((prev) => {
+      if (
+        prev.visible === geom.visible &&
+        prev.systemIndex === geom.systemIndex &&
+        Math.abs(prev.left - geom.left) < 0.5 &&
+        Math.abs(prev.top - geom.top) < 0.5 &&
+        Math.abs(prev.height - geom.height) < 0.5
+      ) {
+        return prev;
+      }
+      return geom;
+    });
+
+    maybeAutoScroll(geom, forceScroll);
+  }, [maybeAutoScroll]);
+
+  const syncCursorToSecondsRef = useRef(syncCursorToSeconds);
+  syncCursorToSecondsRef.current = syncCursorToSeconds;
+
   const refreshAlphaTabGeometry = useCallback(() => {
     const api = apiRef.current;
     if (!api || !surfaceRef.current) return;
     const xmlForMapping = lastLoadedXmlRef.current ?? musicxmlRef.current;
-    const { noteHitboxes, measureRects } = extractAlphaTabGeometry(
+    const { noteHitboxes, measureRects, cursorSnapshots } = extractAlphaTabGeometry(
       api,
       surfaceRef.current,
       xmlForMapping,
+      timelineRef.current,
     );
     noteHitboxesRef.current = noteHitboxes;
     measureRectsRef.current = measureRects;
+    cursorSnapshotsRef.current = cursorSnapshots;
     syncSelectionOverlays();
+    syncCursorToSecondsRef.current(playheadSecRef.current, false);
   }, [syncSelectionOverlays]);
 
   useEffect(() => {
@@ -499,9 +623,7 @@ export function AlphaTabSheetViewer({
       if (scrollContainerRef.current) {
         settings.player.scrollElement = scrollContainerRef.current;
       }
-      settings.player.scrollMode = followCursor
-        ? alphaTab.ScrollMode.Continuous
-        : alphaTab.ScrollMode.Off;
+      settings.player.scrollMode = alphaTab.ScrollMode.Off;
 
       const api = new alphaTab.AlphaTabApi(surfaceEl, settings);
       apiRef.current = api;
@@ -767,22 +889,20 @@ export function AlphaTabSheetViewer({
     };
   }, [hasMusicXml, pushExternalPosition, clearSafetyTimer, loadXmlIntoApi]);
 
-  // Update zoom / scrollMode / chord-display settings without destroying AlphaTab instance
+  // Update zoom / chord-display settings without destroying AlphaTab instance
   useEffect(() => {
     const api = apiRef.current;
     if (!api) return;
     api.settings.display.scale = zoom;
     api.settings.notation.elements.set(alphaTab.NotationElement.EffectChordNames, effectiveShowChords);
     api.settings.notation.elements.set(alphaTab.NotationElement.ChordDiagrams, false);
-    api.settings.player.scrollMode = followCursor
-      ? alphaTab.ScrollMode.Continuous
-      : alphaTab.ScrollMode.Off;
+    api.settings.player.scrollMode = alphaTab.ScrollMode.Off;
     api.updateSettings();
     if (loadedTracksRef.current.length > 0) {
       api.render();
     }
     refreshAlphaTabGeometry();
-  }, [zoom, followCursor, effectiveShowChords, refreshAlphaTabGeometry]);
+  }, [zoom, effectiveShowChords, refreshAlphaTabGeometry]);
 
   useEffect(() => {
     let rafId: number | null = null;
@@ -884,29 +1004,37 @@ export function AlphaTabSheetViewer({
     };
   }, [musicxml, scoreTitle, effectiveShowChords, chords, notes, tempoBpm, clearSafetyTimer, loadXmlIntoApi]);
 
-  // Sync AlphaTab cursor when paused/seeking/stopped
+  // Sync AlphaTab cursor when paused/seeking/stopped or Follow Cursor is re-enabled
   useEffect(() => {
     pushExternalPosition(playheadSec);
-  }, [playheadSec, isPlaying, pushExternalPosition]);
+    const jumped = Math.abs(playheadSec - lastSyncedSecRef.current) >= 0.25;
+    lastSyncedSecRef.current = playheadSec;
+    if (!isPlaying || jumped) {
+      syncCursorToSeconds(playheadSec, jumped || !isPlaying);
+    }
+  }, [playheadSec, isPlaying, followCursor, pushExternalPosition, syncCursorToSeconds]);
 
   // Smooth rAF sync to authoritative playback clock during active playback
   useEffect(() => {
     if (!isPlaying) return;
     const initClock = midiSynth.getPlaybackClock();
-    pushExternalPosition(initClock.isPlaying ? initClock.currentSec : playheadSecRef.current);
+    const initSec = initClock.isPlaying ? initClock.currentSec : playheadSecRef.current;
+    pushExternalPosition(initSec);
+    syncCursorToSeconds(initSec, true);
 
     let rafId: number | null = null;
     const tick = () => {
       const clock = midiSynth.getPlaybackClock();
       const sec = clock.isPlaying ? clock.currentSec : playheadSecRef.current;
       pushExternalPosition(sec);
+      syncCursorToSeconds(sec, false);
       rafId = requestAnimationFrame(tick);
     };
     rafId = requestAnimationFrame(tick);
     return () => {
       if (rafId !== null) cancelAnimationFrame(rafId);
     };
-  }, [isPlaying, pushExternalPosition]);
+  }, [isPlaying, pushExternalPosition, syncCursorToSeconds]);
 
   if (payloadStatus === "empty" && !musicxml?.trim()) {
     return (
@@ -932,8 +1060,11 @@ export function AlphaTabSheetViewer({
       }
     >
       <style>{`
-        .at-cursor-bar { background: rgba(59, 130, 246, 0.08); }
-        .at-cursor-beat { background: #3b82f6 !important; width: 3px !important; box-shadow: 0 0 8px rgba(59, 130, 246, 0.75); }
+        .at-cursor-bar, .at-cursor-beat {
+          display: none !important;
+          opacity: 0 !important;
+          pointer-events: none !important;
+        }
         .at-highlight * { fill: ${activeBeatInfo?.voiceRoles?.[0] ? SATB_COLORS[activeBeatInfo.voiceRoles[0]] || "#3b82f6" : "#3b82f6"
         } !important; stroke: ${activeBeatInfo?.voiceRoles?.[0] ? SATB_COLORS[activeBeatInfo.voiceRoles[0]] || "#3b82f6" : "#3b82f6"
         } !important; }
@@ -1440,12 +1571,38 @@ export function AlphaTabSheetViewer({
               cleanupNoteDragVisuals();
             }
           }}
+          onWheel={() => {
+            if (performance.now() - programmaticScrollAtRef.current >= 350) {
+              manualScrollPauseUntilRef.current = performance.now() + 1200;
+            }
+          }}
+          onTouchMove={() => {
+            if (performance.now() - programmaticScrollAtRef.current >= 350) {
+              manualScrollPauseUntilRef.current = performance.now() + 1200;
+            }
+          }}
           className={`relative w-full max-w-full overflow-auto rounded-xl border border-[#27273A] bg-[#F8FAFC] p-2 sm:p-4 touch-pan-x touch-pan-y focus:outline-none ${dragTooltip ? "select-none touch-none" : ""
             } ${isFocusMode ? "flex-1 h-full max-h-none min-h-0 overflow-y-auto" : "min-h-[280px] max-h-[560px]"
             } ${onSeek || editMode ? "cursor-pointer" : ""}`}
         >
           <div className="relative min-w-[560px]">
             <div ref={surfaceRef} data-testid="alphatab-surface" className="relative min-w-[560px]" />
+            {playheadRect.visible && (
+              <div
+                data-testid="sheet-music-playhead"
+                style={{
+                  position: "absolute",
+                  left: `${playheadRect.left}px`,
+                  top: `${playheadRect.top}px`,
+                  height: `${playheadRect.height}px`,
+                  width: "3px",
+                  backgroundColor: "#3b82f6",
+                  boxShadow: "0 0 8px rgba(59, 130, 246, 0.75)",
+                  zIndex: 20,
+                  pointerEvents: "none",
+                }}
+              />
+            )}
             {selectedMeasureRects.map((rect) => (
               <div
                 key={`at-sel-measure-${rect.measureNumber}`}

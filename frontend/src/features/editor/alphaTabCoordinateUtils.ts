@@ -1,9 +1,22 @@
 import { type XmlNoteTarget } from "@/features/editor/musicXmlEditor";
 import {
+  wholeNotesToTimeSec,
+  type MusicXmlTimeline,
+} from "@/features/editor/musicXmlTimeline";
+import {
   extractCanonicalXmlMeasures,
   findMeasureRectAtPoint,
   type MeasureBoundingRect,
 } from "@/features/editor/osmdCoordinateUtils";
+
+export interface AlphaTabCursorSnapshot {
+  wholeNote: number;
+  sec: number;
+  left: number;
+  top: number;
+  height: number;
+  systemIndex: number;
+}
 
 export interface AlphaTabNoteHitbox {
   target: XmlNoteTarget;
@@ -71,6 +84,8 @@ interface AlphaTabMasterBarBoundsLike {
 
 interface AlphaTabBoundsLookupLike {
   staffSystems?: Array<{
+    visualBounds?: AlphaTabBoundsLike;
+    realBounds?: AlphaTabBoundsLike;
     bars?: AlphaTabMasterBarBoundsLike[];
   }>;
 }
@@ -88,14 +103,16 @@ export function extractAlphaTabGeometry(
   api: unknown,
   surfaceEl: HTMLElement | null,
   xmlStr: string | null | undefined,
+  timeline: MusicXmlTimeline | null = null,
 ): {
   noteHitboxes: AlphaTabNoteHitbox[];
   measureRects: MeasureBoundingRect[];
+  cursorSnapshots: AlphaTabCursorSnapshot[];
 } {
   const atApi = (api ?? {}) as AlphaTabApiLike;
   const lookup = atApi.boundsLookup ?? atApi.renderer?.boundsLookup;
   if (!lookup || !Array.isArray(lookup.staffSystems)) {
-    return { noteHitboxes: [], measureRects: [] };
+    return { noteHitboxes: [], measureRects: [], cursorSnapshots: [] };
   }
 
   // Compute optional scale/offset if rendered SVG width differs from surface CSS layout
@@ -150,19 +167,48 @@ export function extractAlphaTabGeometry(
     }
   >();
 
-  for (const sys of lookup.staffSystems) {
-    for (const mb of sys?.bars ?? []) {
+  const rawCursorSnapshots: AlphaTabCursorSnapshot[] = [];
+
+  for (let sysIdx = 0; sysIdx < lookup.staffSystems.length; sysIdx++) {
+    const sys = lookup.staffSystems[sysIdx];
+    const sysBars = sys?.bars ?? [];
+    let sysMinY = Infinity;
+    let sysMaxY = -Infinity;
+    const sysBox = sys?.visualBounds ?? sys?.realBounds;
+    if (sysBox && Number.isFinite(sysBox.y) && sysBox.h > 0) {
+      sysMinY = offsetY + sysBox.y * scaleY;
+      sysMaxY = sysMinY + sysBox.h * scaleY;
+    }
+    for (const mb of sysBars) {
+      const box = mb.lineAlignedBounds ?? mb.realBounds ?? mb.visualBounds;
+      if (box && Number.isFinite(box.y) && box.h > 0) {
+        const t = offsetY + box.y * scaleY;
+        const b = t + box.h * scaleY;
+        sysMinY = Math.min(sysMinY, t);
+        sysMaxY = Math.max(sysMaxY, b);
+      }
+    }
+    const sysTop = Number.isFinite(sysMinY) ? sysMinY : 0;
+    const sysHeight = Number.isFinite(sysMinY) && Number.isFinite(sysMaxY)
+      ? Math.max(24, sysMaxY - sysMinY)
+      : 80;
+
+    for (const mb of sysBars) {
       const mIdx = typeof mb?.index === "number" ? mb.index : 0;
       const xmlInfo = xmlMeasures[mIdx];
       const measureNumber = xmlInfo?.measureNumber ?? mIdx + 1;
       const displayNumber = xmlInfo?.displayNumber ?? String(measureNumber);
 
       const box = mb.lineAlignedBounds ?? mb.realBounds ?? mb.visualBounds;
+      let barLeft = 0;
+      let barRight = 0;
       if (box && Number.isFinite(box.x) && Number.isFinite(box.y) && box.w > 0 && box.h > 0) {
         const left = offsetX + box.x * scaleX;
         const top = offsetY + box.y * scaleY;
         const right = left + box.w * scaleX;
         const bottom = top + box.h * scaleY;
+        barLeft = left;
+        barRight = right;
         const prev = measureBoundsAcc.get(mIdx);
         if (prev) {
           prev.minX = Math.min(prev.minX, left);
@@ -182,6 +228,9 @@ export function extractAlphaTabGeometry(
         }
       }
 
+      const timelineSeg = timeline?.segments.find((s) => s.measureNumber === measureNumber) ?? timeline?.segments[mIdx];
+      let sawBeatInBar = false;
+
       for (const barBounds of mb.bars ?? []) {
         for (const beatBounds of barBounds.beats ?? []) {
           const beat = beatBounds.beat;
@@ -196,6 +245,19 @@ export function extractAlphaTabGeometry(
                 ? beat.playbackStart
                 : 0;
           const onsetWhole = Math.max(0, rawStart / ALPHATAB_TICKS_PER_WHOLE);
+          const beatBox = beatBounds.visualBounds ?? beatBounds.realBounds;
+          if (beatBox && Number.isFinite(beatBox.x)) {
+            sawBeatInBar = true;
+            const snapSec = timeline ? wholeNotesToTimeSec(timeline, onsetWhole) : onsetWhole * 2;
+            rawCursorSnapshots.push({
+              wholeNote: onsetWhole,
+              sec: snapSec,
+              left: offsetX + beatBox.x * scaleX,
+              top: sysTop,
+              height: sysHeight,
+              systemIndex: sysIdx,
+            });
+          }
 
           const noteList = beatBounds.notes ?? [];
           if (beat.isRest || noteList.length === 0) {
@@ -251,7 +313,39 @@ export function extractAlphaTabGeometry(
           });
         }
       }
+
+      if (timelineSeg && barRight > barLeft) {
+        if (!sawBeatInBar) {
+          rawCursorSnapshots.push({
+            wholeNote: timelineSeg.wholeNoteStart,
+            sec: timelineSeg.secStart,
+            left: barLeft,
+            top: sysTop,
+            height: sysHeight,
+            systemIndex: sysIdx,
+          });
+        }
+        rawCursorSnapshots.push({
+          wholeNote: Math.max(timelineSeg.wholeNoteStart, timelineSeg.wholeNoteEnd - 1e-4),
+          sec: Math.max(timelineSeg.secStart, timelineSeg.secEnd - 1e-4),
+          left: barRight,
+          top: sysTop,
+          height: sysHeight,
+          systemIndex: sysIdx,
+        });
+      }
     }
+  }
+
+  // Deduplicate simultaneous beats (keeping leftmost x) and sort by wholeNote
+  rawCursorSnapshots.sort((a, b) => a.wholeNote - b.wholeNote || a.left - b.left);
+  const cursorSnapshots: AlphaTabCursorSnapshot[] = [];
+  for (const snap of rawCursorSnapshots) {
+    const prev = cursorSnapshots[cursorSnapshots.length - 1];
+    if (prev && Math.abs(prev.wholeNote - snap.wholeNote) < 1e-4 && prev.systemIndex === snap.systemIndex) {
+      continue;
+    }
+    cursorSnapshots.push(snap);
   }
 
   const measureRects: MeasureBoundingRect[] = Array.from(measureBoundsAcc.values())
@@ -282,7 +376,7 @@ export function extractAlphaTabGeometry(
     }
   }
 
-  return { noteHitboxes, measureRects };
+  return { noteHitboxes, measureRects, cursorSnapshots };
 }
 
 export function findAlphaTabNoteAtPoint(
