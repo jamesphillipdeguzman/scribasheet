@@ -2551,7 +2551,7 @@ export function ProjectStudioPage() {
                       keyMode={activeKeySignature.mode}
                       onApplyKeySignature={handleApplyKeySignature}
                       isMidiPlayground={isMidiPlayground}
-                      defaultEditMode={isMidiPlayground}
+                      defaultEditMode={true}
                       isActiveTab={activeTab === "notation"}
                       metronomeSettings={metronomeSettings}
                       onMetronomeSettingsChange={handleMetronomeSettingsChange}

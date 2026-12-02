@@ -427,25 +427,32 @@ describe("Multi-Measure Selection & Atomic Batch Clear/Remove", () => {
     );
 
     // 4. Click + Drag marquee sweep from empty staff in Measure 1 to Measure 3 -> selects [1, 2, 3]
-    const dispatchPointer = (type: string, clientX: number, clientY: number) => {
-      const ev = new MouseEvent(type, {
-        bubbles: true,
-        cancelable: true,
-        button: 0,
-        clientX,
-        clientY,
-      });
-      Object.defineProperty(ev, "pointerId", { value: 1 });
-      scrollContainer.dispatchEvent(ev);
-    };
-    dispatchPointer("pointerdown", 60, 120);
-    dispatchPointer("pointermove", 290, 135);
-    expect(screen.getByTestId("measure-marquee-box")).toBeInTheDocument();
-    expect(
-      screen.getAllByTestId("selected-measure-highlight").map((h) => h.getAttribute("data-measure-number")),
-    ).toEqual(["1", "2", "3"]);
-    dispatchPointer("pointerup", 290, 135);
-    expect(screen.queryByTestId("measure-marquee-box")).toBeNull();
+    const OrigPointerEvent = globalThis.PointerEvent;
+    if (
+      !OrigPointerEvent ||
+      typeof new OrigPointerEvent("pointerdown", { clientX: 100 }).clientX !== "number"
+    ) {
+      class PolyfillPointerEvent extends MouseEvent {
+        pointerId: number;
+        constructor(type: string, params: PointerEventInit = {}) {
+          super(type, params);
+          this.pointerId = params.pointerId ?? 1;
+        }
+      }
+      globalThis.PointerEvent = PolyfillPointerEvent as unknown as typeof PointerEvent;
+    }
+    try {
+      fireEvent.pointerDown(scrollContainer, { pointerId: 1, button: 0, clientX: 60, clientY: 120 });
+      fireEvent.pointerMove(scrollContainer, { pointerId: 1, clientX: 290, clientY: 135 });
+      expect(screen.getByTestId("measure-marquee-box")).toBeInTheDocument();
+      expect(
+        screen.getAllByTestId("selected-measure-highlight").map((h) => h.getAttribute("data-measure-number")),
+      ).toEqual(["1", "2", "3"]);
+      fireEvent.pointerUp(scrollContainer, { pointerId: 1, clientX: 290, clientY: 135 });
+      expect(screen.queryByTestId("measure-marquee-box")).toBeNull();
+    } finally {
+      globalThis.PointerEvent = OrigPointerEvent;
+    }
 
     // 5. Batch clear selected [1, 2, 3] with Backspace -> replaces contents with whole-measure rests, single Undo restores all!
     fireEvent.keyDown(window, { key: "Backspace" });
