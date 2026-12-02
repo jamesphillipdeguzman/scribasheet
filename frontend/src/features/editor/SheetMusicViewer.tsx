@@ -42,6 +42,12 @@ import {
   setXmlNoteLyric,
 } from "@/features/editor/musicXmlLyrics";
 import {
+  clampTempoBpm,
+  MAX_TEMPO_BPM,
+  MIN_TEMPO_BPM,
+  parseTempoInput,
+} from "@/features/editor/autoDurationUtils";
+import {
   addChordToneToXmlNote,
   addMeasureToAllParts,
   computeDiatonicDragPitch,
@@ -50,6 +56,7 @@ import {
   deleteXmlNote,
   type DiatonicPitchResult,
   type EditableNoteType,
+  extractTempoMarkingsFromXml,
   flipXmlNoteStem,
   formatPitchLabel,
   getXmlNoteInfo,
@@ -74,6 +81,7 @@ import {
   toggleXmlNoteTuplet,
   transposeXmlNote,
   TUPLET_RATIOS,
+  updateXmlTempoMarking,
   type XmlAccidentalType,
   type XmlArticulationType,
   type XmlNoteInfo,
@@ -160,7 +168,7 @@ interface SheetMusicViewerProps {
   isActiveTab?: boolean;
   metronomeSettings?: MetronomeSettings;
   onMetronomeSettingsChange?: (next: MetronomeSettings) => void;
-  onTempoChange?: (nextBpm: number) => void;
+  onTempoChange?: (nextBpm: number, measureNumber?: number) => void;
   canUndo?: boolean;
   canRedo?: boolean;
   onUndo?: () => void;
@@ -355,9 +363,19 @@ export const SheetMusicViewer = memo(function SheetMusicViewer({
     width: number;
     height: number;
   }
+  interface TempoHitbox {
+    el: Element | null;
+    measureNumber: number;
+    bpm: number;
+    left: number;
+    top: number;
+    width: number;
+    height: number;
+  }
   const measureRectsRef = useRef<MeasureBoundingRect[]>([]);
   const chordHitboxesRef = useRef<ChordHitbox[]>([]);
   const lyricHitboxesRef = useRef<LyricHitbox[]>([]);
+  const tempoHitboxesRef = useRef<TempoHitbox[]>([]);
   const renderedEventsRef = useRef<RenderedMusicalEvent[]>([]);
   const cursorSnapshotsRef = useRef<OsmdCursorSnapshot[]>([]);
   const lastCursorWholeRef = useRef<number>(-1);
@@ -377,6 +395,7 @@ export const SheetMusicViewer = memo(function SheetMusicViewer({
   const [editMode, setEditMode] = useState(Boolean(defaultEditMode));
   const [noteInputMode, setNoteInputMode] = useState(false);
   const [restInputMode, setRestInputMode] = useState(false);
+  const [autoDurationEnabled, setAutoDurationEnabled] = useState(false);
   const [activeTupletActual, setActiveTupletActual] = useState<number | null>(null);
   const [activeDuration, setActiveDuration] = useState<EditableNoteType>("quarter");
   const [activeDotted, setActiveDotted] = useState(false);
@@ -391,6 +410,13 @@ export const SheetMusicViewer = memo(function SheetMusicViewer({
   const [selectedMeasureRect, setSelectedMeasureRect] = useState<MeasureBoundingRect | null>(null);
   const [pendingOverflow, setPendingOverflow] = useState<PendingOverflowWarning | null>(null);
   const [activeLyricVerse, setActiveLyricVerse] = useState<LyricVerseNumber>(1);
+  const [inlineTempoSession, setInlineTempoSession] = useState<{
+    measureNumber: number;
+    initialBpm: number;
+    draft: string;
+    error: string | null;
+    anchor: { left: number; top: number };
+  } | null>(null);
   const [inlineChordSession, setInlineChordSession] = useState<{
     measureNumber: number;
     onsetWhole: number;
@@ -460,6 +486,7 @@ export const SheetMusicViewer = memo(function SheetMusicViewer({
     setSelectedMeasureRect(null);
     setInlineChordSession(null);
     setInlineLyricSession(null);
+    setInlineTempoSession(null);
     setPaletteStatusMsg(null);
   }, [musicxml]);
   const [renderError, setRenderError] = useState<string | null>(null);
@@ -1543,10 +1570,125 @@ export const SheetMusicViewer = memo(function SheetMusicViewer({
       }
     }
 
+    // Index rendered OSMD tempo / metronome markings (StaveTempo & GraphicalInstantaneousTempoExpression)
+    const newTempoHitboxes: TempoHitbox[] = [];
+    if (containerRef.current) {
+      const xmlTempos = extractTempoMarkingsFromXml(
+        lastEditedXmlRef.current ?? musicxml ?? resolvedXml,
+      );
+      const seenTempoEls = new Set<Element>();
+      const registerTempoElement = (
+        el: Element,
+        fallbackIndex: number,
+        explicitMeasure?: number,
+        explicitBpm?: number,
+      ) => {
+        if (seenTempoEls.has(el)) return;
+        seenTempoEls.add(el);
+        const xmlMatch =
+          (explicitMeasure !== undefined
+            ? xmlTempos.find((t) => t.measureNumber === explicitMeasure)
+            : undefined) ?? xmlTempos[fallbackIndex];
+        const attrMeasure = Number.parseInt(el.getAttribute("data-tempo-measure") || "", 10);
+        const attrBpm = Number.parseFloat(el.getAttribute("data-tempo-bpm") || "");
+        const resolvedMeasure =
+          explicitMeasure ??
+          (Number.isFinite(attrMeasure) ? attrMeasure : undefined) ??
+          xmlMatch?.measureNumber ??
+          1;
+        const resolvedBpm = clampTempoBpm(
+          explicitBpm ??
+            (Number.isFinite(attrBpm) ? attrBpm : undefined) ??
+            xmlMatch?.bpm ??
+            tempoBpm,
+          tempoBpm,
+        );
+
+        const mBounds = measureBoundsMap.get(resolvedMeasure);
+        let left = mBounds ? mBounds.minX : 18;
+        let top = mBounds ? Math.max(8, mBounds.minY - 28) : 14;
+        let width = 64;
+        let height = 22;
+
+        if (containerRect && typeof el.getBoundingClientRect === "function") {
+          const r = el.getBoundingClientRect();
+          if (r.width > 0 || r.height > 0) {
+            left = r.left - containerRect.left;
+            top = r.top - containerRect.top;
+            width = Math.max(36, r.width);
+            height = Math.max(18, r.height);
+          }
+        }
+
+        el.setAttribute("data-tempo-marking", "true");
+        el.setAttribute("data-tempo-measure", String(resolvedMeasure));
+        el.setAttribute("data-tempo-bpm", String(resolvedBpm));
+        if (el instanceof SVGElement || el instanceof HTMLElement) {
+          el.style.pointerEvents = "all";
+          el.style.cursor = "pointer";
+        }
+        newTempoHitboxes.push({
+          el,
+          measureNumber: resolvedMeasure,
+          bpm: resolvedBpm,
+          left,
+          top,
+          width,
+          height,
+        });
+      };
+
+      const graphicPages = (
+        osmd.GraphicSheet as unknown as {
+          MusicPages?: Array<{
+            MusicSystems?: Array<{
+              StaffLines?: Array<{
+                AbstractExpressions?: Array<{
+                  GraphicalLabel?: { SVGNode?: Element };
+                  Label?: { SVGNode?: Element };
+                  SourceExpression?: { TempoInBpm?: number };
+                  parentMeasure?: { MeasureNumber?: number };
+                }>;
+              }>;
+            }>;
+          }>;
+        }
+      )?.MusicPages;
+
+      if (Array.isArray(graphicPages)) {
+        for (const page of graphicPages) {
+          for (const sys of page?.MusicSystems || []) {
+            for (const sl of sys?.StaffLines || []) {
+              for (const expr of sl?.AbstractExpressions || []) {
+                const svgNode = expr?.GraphicalLabel?.SVGNode ?? expr?.Label?.SVGNode;
+                const exprBpm = expr?.SourceExpression?.TempoInBpm;
+                const exprMeasure = expr?.parentMeasure?.MeasureNumber;
+                if (
+                  svgNode instanceof Element &&
+                  (typeof exprBpm === "number" ||
+                    svgNode.classList?.contains("vf-stavetempo") ||
+                    svgNode.hasAttribute("data-tempo-marking"))
+                ) {
+                  registerTempoElement(svgNode, newTempoHitboxes.length, exprMeasure, exprBpm);
+                }
+              }
+            }
+          }
+        }
+      }
+
+      for (const el of Array.from(
+        containerRef.current.querySelectorAll("g.vf-stavetempo, [data-tempo-marking]"),
+      )) {
+        registerTempoElement(el, newTempoHitboxes.length);
+      }
+    }
+
     svgNoteTargetMapRef.current = newMap;
     renderedNoteHitboxesRef.current = newHitboxes;
     chordHitboxesRef.current = newChordHitboxes;
     lyricHitboxesRef.current = newLyricHitboxes;
+    tempoHitboxesRef.current = newTempoHitboxes;
     staffLineSpacingMapRef.current = newSpacingMap;
     measureRectsRef.current = Array.from(measureBoundsMap.entries()).map(([measureNumber, b]) => ({
       measureNumber,
@@ -1609,12 +1751,14 @@ export const SheetMusicViewer = memo(function SheetMusicViewer({
     renderedNoteHitboxesRef.current = [];
     chordHitboxesRef.current = [];
     lyricHitboxesRef.current = [];
+    tempoHitboxesRef.current = [];
     staffLineSpacingMapRef.current = new Map();
     measureRectsRef.current = [];
     setSelectedMeasureNumber(null);
     setSelectedMeasureRect(null);
     setInlineChordSession(null);
     setInlineLyricSession(null);
+    setInlineTempoSession(null);
     cursorSnapshotsRef.current = [];
     baseGeomRef.current = null;
     nextGeomRef.current = null;
@@ -1880,6 +2024,10 @@ export const SheetMusicViewer = memo(function SheetMusicViewer({
 
   const restoreScoreContainerFocus = useCallback(() => {
     window.requestAnimationFrame(() => {
+      const activeEl = document.activeElement as HTMLElement | null;
+      if (activeEl?.closest?.('[data-inline-score-editor="true"]')) {
+        return;
+      }
       scrollContainerRef.current?.focus?.({ preventScroll: true });
     });
   }, []);
@@ -2361,6 +2509,7 @@ export const SheetMusicViewer = memo(function SheetMusicViewer({
       if (
         inlineChordSession ||
         inlineLyricSession ||
+        inlineTempoSession ||
         tag === "INPUT" ||
         tag === "SELECT" ||
         tag === "TEXTAREA" ||
@@ -2527,6 +2676,7 @@ export const SheetMusicViewer = memo(function SheetMusicViewer({
       if (e.key in shortcutDurMap) {
         e.preventDefault();
         const dur = shortcutDurMap[e.key];
+        setAutoDurationEnabled(false);
         setActiveDuration(dur);
         if (selectedTarget) {
           const res = setXmlNoteDuration(resolvedXml, selectedTarget, dur, {
@@ -2663,6 +2813,7 @@ export const SheetMusicViewer = memo(function SheetMusicViewer({
     onMusicXmlChange,
     inlineChordSession,
     inlineLyricSession,
+    inlineTempoSession,
     openChordEditor,
     openLyricEditor,
   ]);
@@ -2927,6 +3078,107 @@ export const SheetMusicViewer = memo(function SheetMusicViewer({
     [],
   );
 
+  const resolveTempoMarkingAtEvent = useCallback(
+    (e: { target: EventTarget | null; clientX: number; clientY: number }): TempoHitbox | null => {
+      const targetEl = e.target as Element | null;
+      if (targetEl) {
+        const directHit = tempoHitboxesRef.current.find(
+          (t) => t.el && (t.el === targetEl || t.el.contains(targetEl)),
+        );
+        if (directHit) return directHit;
+
+        const ancestorTempo = targetEl.closest("g.vf-stavetempo, [data-tempo-marking]");
+        if (ancestorTempo && containerRef.current?.contains(ancestorTempo)) {
+          const mAttr = Number.parseInt(ancestorTempo.getAttribute("data-tempo-measure") || "", 10);
+          const bpmAttr = Number.parseFloat(ancestorTempo.getAttribute("data-tempo-bpm") || "");
+          const r =
+            typeof ancestorTempo.getBoundingClientRect === "function"
+              ? ancestorTempo.getBoundingClientRect()
+              : null;
+          const containerRect = containerRef.current.getBoundingClientRect();
+          return {
+            el: ancestorTempo,
+            measureNumber: Number.isFinite(mAttr) ? mAttr : 1,
+            bpm: clampTempoBpm(Number.isFinite(bpmAttr) ? bpmAttr : tempoBpm, tempoBpm),
+            left: r && (r.width > 0 || r.height > 0) ? r.left - containerRect.left : 18,
+            top: r && (r.width > 0 || r.height > 0) ? r.top - containerRect.top : 14,
+            width: r && r.width > 0 ? r.width : 64,
+            height: r && r.height > 0 ? r.height : 22,
+          };
+        }
+      }
+
+      const containerRect = containerRef.current?.getBoundingClientRect();
+      if (containerRect && Number.isFinite(e.clientX) && Number.isFinite(e.clientY)) {
+        const clickX = e.clientX - containerRect.left;
+        const clickY = e.clientY - containerRect.top;
+        const byRect = tempoHitboxesRef.current.find(
+          (t) =>
+            clickX >= t.left - 6 &&
+            clickX <= t.left + t.width + 6 &&
+            clickY >= t.top - 6 &&
+            clickY <= t.top + t.height + 6,
+        );
+        if (byRect) return byRect;
+      }
+
+      return null;
+    },
+    [tempoBpm],
+  );
+
+  const openInlineTempoEditor = useCallback((hitbox: TempoHitbox) => {
+    setInlineChordSession(null);
+    setInlineLyricSession(null);
+    setInlineTempoSession({
+      measureNumber: hitbox.measureNumber,
+      initialBpm: clampTempoBpm(hitbox.bpm, tempoBpm),
+      draft: String(clampTempoBpm(hitbox.bpm, tempoBpm)),
+      error: null,
+      anchor: {
+        left: Math.max(8, hitbox.left),
+        top: Math.max(4, hitbox.top),
+      },
+    });
+  }, [tempoBpm]);
+
+  const commitInlineTempo = useCallback(() => {
+    if (!inlineTempoSession) return;
+    const parsed = parseTempoInput(inlineTempoSession.draft);
+    const { measureNumber } = inlineTempoSession;
+    setInlineTempoSession(null);
+    restoreScoreContainerFocus();
+    if (parsed === null) return;
+
+    if (scrollContainerRef.current) {
+      savedScrollRef.current = {
+        top: scrollContainerRef.current.scrollTop,
+        left: scrollContainerRef.current.scrollLeft,
+      };
+    }
+
+    if (onTempoChange) {
+      onTempoChange(parsed, measureNumber);
+      return;
+    }
+
+    const currentXml = lastEditedXmlRef.current ?? resolvedXml ?? musicxml;
+    if (!currentXml || !onMusicXmlChange) return;
+    const nextXml = updateXmlTempoMarking(currentXml, parsed, { measureNumber });
+    if (nextXml) {
+      applyXmlEdit(nextXml, selectedTarget, `Tempo: ${parsed} BPM`);
+    }
+  }, [
+    applyXmlEdit,
+    inlineTempoSession,
+    musicxml,
+    onMusicXmlChange,
+    onTempoChange,
+    resolvedXml,
+    restoreScoreContainerFocus,
+    selectedTarget,
+  ]);
+
   const handleScoreClick = (e: React.MouseEvent<HTMLDivElement>) => {
     if (suppressNextClickRef.current) {
       suppressNextClickRef.current = false;
@@ -2936,7 +3188,7 @@ export const SheetMusicViewer = memo(function SheetMusicViewer({
     const clickedEl = e.target as Element | null;
     if (
       clickedEl?.closest(
-        "input, textarea, select, button, [data-testid='inline-score-text-editor']",
+        "input, textarea, select, button, [data-testid='inline-score-text-editor'], [data-testid='inline-tempo-editor']",
       )
     ) {
       return;
@@ -2945,6 +3197,18 @@ export const SheetMusicViewer = memo(function SheetMusicViewer({
     // Close open inline editors if user clicks back onto the score surface
     if (inlineChordSession) setInlineChordSession(null);
     if (inlineLyricSession) setInlineLyricSession(null);
+    if (inlineTempoSession) setInlineTempoSession(null);
+
+    // 0. Check rendered OSMD metronome / tempo marking first (without disturbing note selection or scroll)
+    if (!isPlaying && (onTempoChange || onMusicXmlChange)) {
+      const tempoHit = resolveTempoMarkingAtEvent(e);
+      if (tempoHit) {
+        e.preventDefault();
+        e.stopPropagation();
+        openInlineTempoEditor(tempoHit);
+        return;
+      }
+    }
 
     // 1. Check notehead click: seeks to the clicked note's exact beat offset, selects when paused, and auditions pitched notes
     const hit = resolveNoteTargetAtEvent(e);
@@ -3059,7 +3323,19 @@ export const SheetMusicViewer = memo(function SheetMusicViewer({
   };
 
   const handleScoreDoubleClick = (e: React.MouseEvent<HTMLDivElement>) => {
-    if (!onMusicXmlChange || !(resolvedXml ?? musicxml)) return;
+    if (!onMusicXmlChange && !onTempoChange) return;
+    if (!(resolvedXml ?? musicxml)) return;
+
+    if (!isPlaying) {
+      const tempoHit = resolveTempoMarkingAtEvent(e);
+      if (tempoHit) {
+        e.preventDefault();
+        e.stopPropagation();
+        openInlineTempoEditor(tempoHit);
+        return;
+      }
+    }
+    if (!onMusicXmlChange) return;
     const targetEl = e.target as Element | null;
     const containerRect = containerRef.current?.getBoundingClientRect();
     const clickX = containerRect ? e.clientX - containerRect.left : NaN;
@@ -3361,6 +3637,7 @@ export const SheetMusicViewer = memo(function SheetMusicViewer({
               noteInputMode={noteInputMode}
               onToggleNoteInputMode={() => setNoteInputMode((v) => !v)}
               restInputMode={restInputMode}
+              autoDurationEnabled={autoDurationEnabled}
               activeTupletActual={activeTupletActual}
               activeDuration={activeDuration}
               activeDotted={activeDotted}
@@ -3407,6 +3684,7 @@ export const SheetMusicViewer = memo(function SheetMusicViewer({
               isChordEditorOpen={Boolean(inlineChordSession)}
               isLyricEditorOpen={Boolean(inlineLyricSession)}
               onSelectDuration={(dur) => {
+                setAutoDurationEnabled(false);
                 setActiveDuration(dur);
                 if (!selectedTarget) return;
                 const res = setXmlNoteDuration(activeXml, selectedTarget, dur, {
@@ -3526,6 +3804,12 @@ export const SheetMusicViewer = memo(function SheetMusicViewer({
                 activeDotted={activeDotted}
                 activeVoice={activeVoice}
                 restInputMode={restInputMode}
+                autoDurationEnabled={autoDurationEnabled}
+                onAutoDurationChange={setAutoDurationEnabled}
+                onAutoDetectedDuration={(dur, dotted) => {
+                  setActiveDuration(dur);
+                  setActiveDotted(dotted);
+                }}
                 selectedTarget={selectedTarget}
                 metronomeSettings={metronomeSettings}
                 onMetronomeSettingsChange={onMetronomeSettingsChange}
@@ -3661,6 +3945,73 @@ export const SheetMusicViewer = memo(function SheetMusicViewer({
                   restoreScoreContainerFocus();
                 }}
               />
+            )}
+            {inlineTempoSession && (
+              <div
+                data-testid="inline-tempo-editor"
+                data-inline-score-editor="true"
+                onClick={(e) => e.stopPropagation()}
+                onDoubleClick={(e) => e.stopPropagation()}
+                onPointerDown={(e) => e.stopPropagation()}
+                style={{
+                  position: "absolute",
+                  left: `${inlineTempoSession.anchor.left}px`,
+                  top: `${inlineTempoSession.anchor.top}px`,
+                  zIndex: 45,
+                }}
+                className="flex items-center gap-1.5 rounded-lg border border-violet-500/70 bg-white px-2 py-1 text-xs shadow-xl dark:border-violet-400/60 dark:bg-[#11111B] dark:text-[#F5F3FF]"
+              >
+                <span className="font-semibold text-stone-700 dark:text-[#C4C4D4]">♩ =</span>
+                <input
+                  type="number"
+                  data-testid="inline-tempo-input"
+                  aria-label="Edit score tempo BPM"
+                  autoFocus
+                  min={MIN_TEMPO_BPM}
+                  max={MAX_TEMPO_BPM}
+                  value={inlineTempoSession.draft}
+                  onFocus={(e) => e.currentTarget.select()}
+                  onChange={(e) =>
+                    setInlineTempoSession((prev) =>
+                      prev ? { ...prev, draft: e.target.value, error: null } : prev,
+                    )
+                  }
+                  onBlur={commitInlineTempo}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") {
+                      e.preventDefault();
+                      commitInlineTempo();
+                    } else if (e.key === "Escape") {
+                      e.preventDefault();
+                      setInlineTempoSession(null);
+                      restoreScoreContainerFocus();
+                    } else if (e.key === "ArrowUp" || e.key === "ArrowDown") {
+                      e.preventDefault();
+                      const delta = (e.key === "ArrowUp" ? 1 : -1) * (e.shiftKey ? 5 : 1);
+                      setInlineTempoSession((prev) => {
+                        if (!prev) return prev;
+                        const base = parseTempoInput(prev.draft) ?? prev.initialBpm;
+                        const nextBpm = clampTempoBpm(base + delta, prev.initialBpm);
+                        return { ...prev, draft: String(nextBpm) };
+                      });
+                    }
+                  }}
+                  onWheel={(e) => {
+                    if (document.activeElement === e.currentTarget) {
+                      e.preventDefault();
+                      const delta = e.deltaY < 0 ? 1 : -1;
+                      setInlineTempoSession((prev) => {
+                        if (!prev) return prev;
+                        const base = parseTempoInput(prev.draft) ?? prev.initialBpm;
+                        const nextBpm = clampTempoBpm(base + delta, prev.initialBpm);
+                        return { ...prev, draft: String(nextBpm) };
+                      });
+                    }
+                  }}
+                  className="h-6 w-14 rounded border border-stone-300 bg-white px-1 font-mono text-xs text-stone-900 focus:outline-none focus:ring-2 focus:ring-violet-500/40 dark:border-[#27273A] dark:bg-[#09090F] dark:text-[#F5F3FF]"
+                />
+                <span className="text-[10px] text-stone-500 dark:text-[#A1A1AA]">BPM</span>
+              </div>
             )}
           </div>
         </div>

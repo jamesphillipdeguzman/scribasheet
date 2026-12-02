@@ -74,6 +74,7 @@ interface NotationCommandPaletteProps {
   noteInputMode: boolean;
   onToggleNoteInputMode: () => void;
   restInputMode?: boolean;
+  autoDurationEnabled?: boolean;
   activeTupletActual?: number | null;
   activeDuration: EditableNoteType;
   activeDotted: boolean;
@@ -189,6 +190,7 @@ export function NotationCommandPalette({
   noteInputMode,
   onToggleNoteInputMode,
   restInputMode = false,
+  autoDurationEnabled = false,
   activeTupletActual = null,
   activeDuration,
   activeDotted,
@@ -232,8 +234,14 @@ export function NotationCommandPalette({
   const [showShortcuts, setShowShortcuts] = useState(false);
 
   const hasSelection = Boolean(selectedTarget);
-  const currentDuration = noteInfo?.durationType ?? activeDuration;
-  const currentDotted = noteInfo ? noteInfo.dotted : activeDotted;
+  const currentDuration = autoDurationEnabled
+    ? activeDuration
+    : (noteInfo?.durationType ?? activeDuration);
+  const currentDotted = autoDurationEnabled
+    ? activeDotted
+    : noteInfo
+      ? noteInfo.dotted
+      : activeDotted;
   const currentVoice = noteInfo?.voice === "2" ? "2" : noteInfo ? "1" : activeVoice;
 
   const btnClass = (isActive: boolean, isDisabled: boolean) =>

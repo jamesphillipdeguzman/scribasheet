@@ -264,6 +264,7 @@ export function WaveformPlayer({
   }, [isPlaying, sourceMode, metronomeSettings, tempoBpm, playbackRate, timeSignature, metronomeBeatSchedule]);
 
   const playAttemptRef = useRef(0);
+  const prevTempoBpmRef = useRef(tempoBpm);
 
   const startMidiPlayback = async (fromSec: number, opts?: { skipCountIn?: boolean }) => {
     const attemptId = ++playAttemptRef.current;
@@ -317,6 +318,19 @@ export function WaveformPlayer({
       beginSynth();
     }
   };
+
+  useEffect(() => {
+    const prevTempo = prevTempoBpmRef.current;
+    prevTempoBpmRef.current = tempoBpm;
+    if (prevTempo === tempoBpm || !isPlaying || sourceMode !== "midi") return;
+    const clock = midiSynth.getPlaybackClock();
+    const currentPos = clock.isPlaying ? clock.currentSec : playheadSecRef.current;
+    const scaledPos =
+      prevTempo > 0 && tempoBpm > 0
+        ? Math.max(0, Number(((currentPos * prevTempo) / tempoBpm).toFixed(3)))
+        : currentPos;
+    void startMidiPlayback(scaledPos, { skipCountIn: true });
+  }, [tempoBpm, isPlaying, sourceMode]);
 
   useEffect(() => {
     if (!seekRequest) return;

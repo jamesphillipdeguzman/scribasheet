@@ -1,9 +1,20 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Circle, Keyboard, Mic, MicOff, Piano, Radio, Square, Volume2, VolumeX } from "lucide-react";
+import { Circle, Keyboard, Mic, MicOff, Piano, Radio, Square, Timer, Volume2, VolumeX } from "lucide-react";
 import { clampKeyFifths, spellMidiPitch } from "@/lib/keySignature";
 import { createLivePitchNoteTracker, type LivePitchFrameResult } from "@/utils/livePitchNoteTracker";
 import { acquireExclusiveMic, releaseExclusiveMic } from "@/utils/micCoordinator";
 import { DEFAULT_TUNER_FFT_SIZE } from "@/utils/pitchTuner";
+import {
+  AUTO_DURATION_CHORD_WINDOW_MS,
+  type AutoDurationCommitEvent,
+  clampTempoBpm,
+  createAutoDurationStepTracker,
+  createTapTempoTracker,
+  detectAutoStepDuration,
+  MAX_TEMPO_BPM,
+  MIN_TEMPO_BPM,
+  parseTempoInput,
+} from "@/features/editor/autoDurationUtils";
 import { metronomeEngine, type MetronomeSettings } from "@/features/editor/metronome";
 import {
   buildQuantizedRecordedNotes,
@@ -37,6 +48,9 @@ interface NotationMidiBarProps {
   activeDotted: boolean;
   activeVoice: "1" | "2";
   restInputMode?: boolean;
+  autoDurationEnabled?: boolean;
+  onAutoDurationChange?: (enabled: boolean) => void;
+  onAutoDetectedDuration?: (durationType: EditableNoteType, dotted: boolean) => void;
   selectedTarget: XmlNoteTarget | null;
   metronomeSettings?: MetronomeSettings;
   onMetronomeSettingsChange?: (next: MetronomeSettings) => void;
@@ -97,6 +111,9 @@ export function NotationMidiBar({
   activeDotted,
   activeVoice,
   restInputMode = false,
+  autoDurationEnabled,
+  onAutoDurationChange,
+  onAutoDetectedDuration,
   selectedTarget,
   metronomeSettings,
   onMetronomeSettingsChange,
@@ -108,12 +125,40 @@ export function NotationMidiBar({
   const autoSlursTiesRef = useRef(autoSlursTies);
   autoSlursTiesRef.current = autoSlursTies;
   const [stepInputEnabled, setStepInputEnabled] = useState<boolean>(false);
+  const [localAutoDuration, setLocalAutoDuration] = useState<boolean>(false);
+  const effectiveAutoDuration =
+    autoDurationEnabled !== undefined ? autoDurationEnabled : localAutoDuration;
+  const setAutoDurationState = useCallback(
+    (next: boolean) => {
+      if (onAutoDurationChange) {
+        onAutoDurationChange(next);
+      } else {
+        setLocalAutoDuration(next);
+      }
+    },
+    [onAutoDurationChange],
+  );
   const [isRecording, setIsRecording] = useState<boolean>(false);
   const [countInEnabled, setCountInEnabled] = useState<boolean>(false);
   const [countingIn, setCountingIn] = useState<boolean>(false);
   const [snapMode, setSnapMode] = useState<SnapGridMode>("1/16");
   const [targetStaff, setTargetStaff] = useState<1 | 2>(1);
   const [midiStatusNote, setMidiStatusNote] = useState<string | null>(null);
+  const [bpmDraft, setBpmDraft] = useState<string>(() => String(clampTempoBpm(tempoBpm)));
+
+  useEffect(() => {
+    setBpmDraft(String(clampTempoBpm(tempoBpm)));
+  }, [tempoBpm]);
+
+  // Keep standalone metronome tempo synced whenever authoritative BPM changes
+  useEffect(() => {
+    if (metronomeEngine.getMode() !== "standalone" || !metronomeSettings) return;
+    metronomeEngine.updateStandalone({
+      bpm: clampTempoBpm(tempoBpm),
+      scoreTimeSignature: timeSignature,
+      settings: metronomeSettings,
+    });
+  }, [tempoBpm, timeSignature, metronomeSettings]);
 
   // Live Mic / Violin input state
   const [micStatus, setMicStatus] = useState<MicInputStatus>("idle");
@@ -141,6 +186,8 @@ export function NotationMidiBar({
   onCommitXmlRef.current = onCommitXml;
   const stepInputEnabledRef = useRef(stepInputEnabled);
   stepInputEnabledRef.current = stepInputEnabled;
+  const effectiveAutoDurationRef = useRef(effectiveAutoDuration);
+  effectiveAutoDurationRef.current = effectiveAutoDuration;
   const isRecordingRef = useRef(isRecording);
   isRecordingRef.current = isRecording;
   const countingInRef = useRef(countingIn);
@@ -155,9 +202,31 @@ export function NotationMidiBar({
   restInputModeRef.current = restInputMode;
   const monitorEnabledRef = useRef(monitorEnabled);
   monitorEnabledRef.current = monitorEnabled;
+  const tempoBpmRef = useRef(tempoBpm);
+  tempoBpmRef.current = tempoBpm;
+  const snapModeRef = useRef(snapMode);
+  snapModeRef.current = snapMode;
+  const clefModeRef = useRef(clefMode);
+  clefModeRef.current = clefMode;
+  const targetStaffRef = useRef(targetStaff);
+  targetStaffRef.current = targetStaff;
+  const onAutoDetectedDurationRef = useRef(onAutoDetectedDuration);
+  onAutoDetectedDurationRef.current = onAutoDetectedDuration;
+  const onTempoChangeRef = useRef(onTempoChange);
+  onTempoChangeRef.current = onTempoChange;
 
   const stepBufferRef = useRef<number[]>([]);
   const stepTimerRef = useRef<number | null>(null);
+  const autoDurationTrackerRef = useRef(
+    createAutoDurationStepTracker({ chordWindowMs: AUTO_DURATION_CHORD_WINDOW_MS }),
+  );
+  const tapTempoTrackerRef = useRef(createTapTempoTracker());
+
+  useEffect(() => {
+    if (!stepInputEnabled || !effectiveAutoDuration) {
+      autoDurationTrackerRef.current.reset();
+    }
+  }, [stepInputEnabled, effectiveAutoDuration]);
 
   const recStartPerfRef = useRef<number>(0);
   const recOpenNotesRef = useRef<Map<number, { onsetSec: number; velocity: number }>>(new Map());
@@ -183,6 +252,33 @@ export function NotationMidiBar({
   useEffect(() => {
     pitchTrackerRef.current.updateConfig({ confidenceThreshold: micConfidenceThreshold });
   }, [micConfidenceThreshold]);
+
+  const commitAutoDurationEvents = useCallback((events: AutoDurationCommitEvent[]) => {
+    for (const ev of events) {
+      if (!activeXmlRef.current || ev.pitchesMidi.length === 0) continue;
+      const detected = detectAutoStepDuration(
+        ev.durationMs,
+        tempoBpmRef.current,
+        snapModeRef.current,
+      );
+      onAutoDetectedDurationRef.current?.(detected.durationType, detected.dotted);
+      const effectiveStaff: 1 | 2 = clefModeRef.current === "bass" ? 2 : targetStaffRef.current;
+      const res = insertStepMidiNotesIntoXml(activeXmlRef.current, {
+        pitchesMidi: restInputModeRef.current ? [] : ev.pitchesMidi,
+        durationType: detected.durationType,
+        dotted: detected.dotted,
+        isRest: restInputModeRef.current,
+        voice: activeVoiceRef.current,
+        staffNumber: effectiveStaff,
+        cursorTarget: selectedTargetRef.current,
+      });
+      if (res) {
+        activeXmlRef.current = res.xml;
+        selectedTargetRef.current = res.nextCursorTarget;
+        onCommitXmlRef.current(res.xml, res.nextCursorTarget);
+      }
+    }
+  }, []);
 
   const flushStepChord = useCallback(() => {
     stepTimerRef.current = null;
@@ -210,6 +306,7 @@ export function NotationMidiBar({
       metronomeEngine.stop();
       setCountingIn(false);
       setIsRecording(false);
+      autoDurationTrackerRef.current.reset();
       midiSynth.stopAllSustainedNotes();
 
       const nowSec = Math.max(0.05, (performance.now() - recStartPerfRef.current) / 1000);
@@ -250,7 +347,7 @@ export function NotationMidiBar({
   );
 
   const handleNoteOn = useCallback(
-    (pitchMidi: number, velocity: number) => {
+    (pitchMidi: number, velocity: number, timeStampMs?: number) => {
       if (!isActiveTab) return;
       if (monitorEnabled) {
         midiSynth.startSustainedNote(pitchMidi, velocity, 0.85, 0);
@@ -272,6 +369,17 @@ export function NotationMidiBar({
       }
 
       if (stepInputEnabled) {
+        if (effectiveAutoDurationRef.current) {
+          const ts =
+            typeof timeStampMs === "number" && Number.isFinite(timeStampMs)
+              ? timeStampMs
+              : performance.now();
+          const committed = autoDurationTrackerRef.current.noteOn(pitchMidi, ts);
+          if (committed.length > 0) {
+            commitAutoDurationEvents(committed);
+          }
+          return;
+        }
         stepBufferRef.current.push(pitchMidi);
         if (stepTimerRef.current !== null) {
           window.clearTimeout(stepTimerRef.current);
@@ -279,11 +387,19 @@ export function NotationMidiBar({
         stepTimerRef.current = window.setTimeout(flushStepChord, CHORD_WINDOW_MS);
       }
     },
-    [countingIn, flushStepChord, isActiveTab, isRecording, monitorEnabled, stepInputEnabled],
+    [
+      commitAutoDurationEvents,
+      countingIn,
+      flushStepChord,
+      isActiveTab,
+      isRecording,
+      monitorEnabled,
+      stepInputEnabled,
+    ],
   );
 
   const handleNoteOff = useCallback(
-    (pitchMidi: number) => {
+    (pitchMidi: number, timeStampMs?: number) => {
       if (!isActiveTab) return;
       if (monitorEnabled) {
         midiSynth.stopSustainedNote(pitchMidi);
@@ -298,9 +414,21 @@ export function NotationMidiBar({
           onsetSec: open.onsetSec,
           offsetSec,
         });
+        return;
+      }
+
+      if (stepInputEnabled && effectiveAutoDurationRef.current) {
+        const ts =
+          typeof timeStampMs === "number" && Number.isFinite(timeStampMs)
+            ? timeStampMs
+            : performance.now();
+        const committed = autoDurationTrackerRef.current.noteOff(pitchMidi, ts);
+        if (committed.length > 0) {
+          commitAutoDurationEvents(committed);
+        }
       }
     },
-    [countingIn, isActiveTab, isRecording, monitorEnabled],
+    [commitAutoDurationEvents, countingIn, isActiveTab, isRecording, monitorEnabled, stepInputEnabled],
   );
 
   const handleNoteOnRef = useRef(handleNoteOn);
@@ -323,6 +451,7 @@ export function NotationMidiBar({
     onNoteOff: handleNoteOff,
     onControlChange: handleControlChange,
     onDisconnect: () => {
+      autoDurationTrackerRef.current.reset();
       midiSynth.stopAllSustainedNotes();
     },
   });
@@ -602,6 +731,12 @@ export function NotationMidiBar({
   // Prevent duplicate listeners when user switches away from Sheet Music tab or unmounts
   useEffect(() => {
     if (!isActiveTab) {
+      if (stepTimerRef.current !== null) {
+        window.clearTimeout(stepTimerRef.current);
+        stepTimerRef.current = null;
+      }
+      stepBufferRef.current = [];
+      autoDurationTrackerRef.current.reset();
       if (isRecording || countingIn) {
         stopRecordingInternal(false);
       }
@@ -616,6 +751,7 @@ export function NotationMidiBar({
     return () => {
       if (stepTimerRef.current !== null) window.clearTimeout(stepTimerRef.current);
       if (micAcceptedTimerRef.current !== null) window.clearTimeout(micAcceptedTimerRef.current);
+      autoDurationTrackerRef.current.reset();
       stopMicInput(false);
       midiSynth.stopAllSustainedNotes();
       metronomeEngine.stop();
@@ -657,6 +793,36 @@ export function NotationMidiBar({
     }
   };
 
+  const applyValidatedBpm = useCallback((nextRawBpm: number) => {
+    const clamped = clampTempoBpm(nextRawBpm, tempoBpmRef.current);
+    setBpmDraft(String(clamped));
+    onTempoChangeRef.current?.(clamped);
+  }, []);
+
+  const commitBpmDraft = useCallback(() => {
+    const parsed = parseTempoInput(bpmDraft);
+    if (parsed === null) {
+      setBpmDraft(String(clampTempoBpm(tempoBpmRef.current)));
+      return;
+    }
+    applyValidatedBpm(parsed);
+  }, [applyValidatedBpm, bpmDraft]);
+
+  const stepBpmDraft = useCallback(
+    (delta: number) => {
+      const base = parseTempoInput(bpmDraft) ?? clampTempoBpm(tempoBpmRef.current);
+      applyValidatedBpm(base + delta);
+    },
+    [applyValidatedBpm, bpmDraft],
+  );
+
+  const handleTapTempo = useCallback(() => {
+    const res = tapTempoTrackerRef.current.tap(performance.now());
+    if (res.bpm !== null) {
+      applyValidatedBpm(res.bpm);
+    }
+  }, [applyValidatedBpm]);
+
   const toggleStandaloneMetronome = () => {
     if (!metronomeSettings || !onMetronomeSettingsChange) return;
     const nextEnabled = !metronomeSettings.enabled;
@@ -696,6 +862,7 @@ export function NotationMidiBar({
             <button
               type="button"
               onClick={() => {
+                autoDurationTrackerRef.current.reset();
                 webMidi.disconnect();
                 midiSynth.stopAllSustainedNotes();
               }}
@@ -771,7 +938,15 @@ export function NotationMidiBar({
           type="button"
           data-testid="notation-step-input-btn"
           aria-pressed={stepInputEnabled}
-          onClick={() => setStepInputEnabled((v) => !v)}
+          onClick={() =>
+            setStepInputEnabled((v) => {
+              const next = !v;
+              if (!next) {
+                autoDurationTrackerRef.current.reset();
+              }
+              return next;
+            })
+          }
           className={`inline-flex items-center gap-1 h-7 rounded-md border px-2 text-[11px] font-medium transition-colors ${
             stepInputEnabled
               ? "border-violet-500 bg-violet-600 text-white dark:bg-violet-500 dark:border-violet-400"
@@ -779,6 +954,29 @@ export function NotationMidiBar({
           }`}
         >
           Step Input: {stepInputEnabled ? "ON" : "OFF"}
+        </button>
+
+        <button
+          type="button"
+          data-testid="notation-auto-duration-btn"
+          aria-label="Auto Duration"
+          aria-pressed={effectiveAutoDuration}
+          title="Measure MIDI key hold duration from noteOn to chord release using current BPM & Grid"
+          onClick={() => {
+            const next = !effectiveAutoDuration;
+            if (!next) {
+              autoDurationTrackerRef.current.reset();
+            }
+            setAutoDurationState(next);
+          }}
+          className={`inline-flex items-center gap-1 h-7 rounded-md border px-2 text-[11px] font-medium transition-colors ${
+            effectiveAutoDuration
+              ? "border-emerald-500 bg-emerald-600 text-white dark:bg-emerald-500 dark:border-emerald-400"
+              : "border-stone-300 bg-white text-stone-700 hover:bg-stone-100 dark:border-[#27273A] dark:bg-[#181825] dark:text-[#C4C4D4]"
+          }`}
+        >
+          <Timer className="h-3 w-3" />
+          Auto Duration
         </button>
 
         {isRecording ? (
@@ -856,17 +1054,48 @@ export function NotationMidiBar({
           BPM
           <input
             type="number"
+            data-testid="notation-bpm-input"
             aria-label="Notation tempo BPM"
-            min={30}
-            max={240}
-            value={Math.round(tempoBpm)}
-            onChange={(e) => {
-              const v = Number.parseInt(e.target.value, 10);
-              if (Number.isFinite(v) && v >= 30 && v <= 240) onTempoChange?.(v);
+            min={MIN_TEMPO_BPM}
+            max={MAX_TEMPO_BPM}
+            value={bpmDraft}
+            onChange={(e) => setBpmDraft(e.target.value)}
+            onBlur={commitBpmDraft}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") {
+                e.preventDefault();
+                commitBpmDraft();
+              } else if (e.key === "Escape") {
+                e.preventDefault();
+                setBpmDraft(String(clampTempoBpm(tempoBpm)));
+              } else if (e.key === "ArrowUp") {
+                e.preventDefault();
+                stepBpmDraft(e.shiftKey ? 5 : 1);
+              } else if (e.key === "ArrowDown") {
+                e.preventDefault();
+                stepBpmDraft(e.shiftKey ? -5 : -1);
+              }
+            }}
+            onWheel={(e) => {
+              if (document.activeElement === e.currentTarget) {
+                e.preventDefault();
+                stepBpmDraft(e.deltaY < 0 ? 1 : -1);
+              }
             }}
             className="h-7 w-14 rounded-md border border-stone-300 bg-white px-1.5 text-[11px] text-stone-900 dark:border-[#27273A] dark:bg-[#181825] dark:text-[#F5F3FF]"
           />
         </label>
+
+        <button
+          type="button"
+          data-testid="notation-tap-tempo-btn"
+          aria-label="Tap tempo"
+          title="Tap repeatedly to set tempo (20–300 BPM)"
+          onClick={handleTapTempo}
+          className="inline-flex items-center h-7 rounded-md border border-stone-300 bg-white px-2 text-[11px] font-medium text-stone-700 hover:bg-stone-100 active:bg-violet-100 dark:border-[#27273A] dark:bg-[#181825] dark:text-[#C4C4D4] dark:hover:text-white"
+        >
+          Tap
+        </button>
 
         {metronomeSettings && onMetronomeSettingsChange && (
           <>

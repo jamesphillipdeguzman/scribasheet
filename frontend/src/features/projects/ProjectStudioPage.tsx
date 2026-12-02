@@ -37,6 +37,7 @@ import { LyricsPanel } from "@/features/editor/LyricsPanel";
 import { PianoRollEditor } from "@/features/editor/PianoRollEditor";
 import { InstrumentTunerControl } from "@/features/editor/InstrumentTunerControl";
 import { KeySignatureControl, type KeyChangeAction } from "@/features/editor/KeySignatureControl";
+import { clampTempoBpm } from "@/features/editor/autoDurationUtils";
 import { type PendingOverflowWarning } from "@/features/editor/MeasureMeterControl";
 import { metronomeEngine } from "@/features/editor/metronome";
 import { midiSynth } from "@/features/editor/midiSynth";
@@ -47,6 +48,7 @@ import {
   type PlaygroundClefMode,
   setScorePickupMeasure,
   updateXmlScoreHeader,
+  updateXmlTempoMarking,
 } from "@/features/editor/musicXmlEditor";
 import { extractScoreStructure, getBeatUnitQuarters } from "@/features/editor/musicXmlStructure";
 import {
@@ -1382,16 +1384,31 @@ export function ProjectStudioPage() {
     clefMode?: PlaygroundClefMode;
   }) => {
     if (!scoreData || !musicxml) return;
-    const nextXml = updateXmlScoreHeader(musicxml, updates) ?? musicxml;
-    const nextTempo = updates.tempoBpm ?? scoreData.tempo_bpm;
-    const nextStructure = extractScoreStructure(nextXml, updates.timeSignature ?? scoreData.time_signature);
+    const normalizedTempo =
+      updates.tempoBpm !== undefined
+        ? clampTempoBpm(updates.tempoBpm, scoreData.tempo_bpm || 120)
+        : undefined;
+    const normalizedUpdates =
+      normalizedTempo !== undefined ? { ...updates, tempoBpm: normalizedTempo } : updates;
+    const nextXml = updateXmlScoreHeader(musicxml, normalizedUpdates) ?? musicxml;
+    const nextTempo = normalizedTempo ?? scoreData.tempo_bpm;
+    const nextStructure = extractScoreStructure(
+      nextXml,
+      normalizedUpdates.timeSignature ?? scoreData.time_signature,
+    );
     const synced = musicXmlToScoreNotes(nextXml, scoreData.tracks, nextTempo);
     mutateScore(
       (prev) => ({
         ...prev,
-        ...(updates.keySignature ? { key_signature: updates.keySignature, key_signature_estimated: false } : {}),
-        ...(updates.timeSignature ? { time_signature: updates.timeSignature, time_signature_estimated: false } : {}),
-        ...(updates.tempoBpm ? { tempo_bpm: updates.tempoBpm, tempo_estimated: false } : {}),
+        ...(normalizedUpdates.keySignature
+          ? { key_signature: normalizedUpdates.keySignature, key_signature_estimated: false }
+          : {}),
+        ...(normalizedUpdates.timeSignature
+          ? { time_signature: normalizedUpdates.timeSignature, time_signature_estimated: false }
+          : {}),
+        ...(normalizedTempo !== undefined
+          ? { tempo_bpm: normalizedTempo, tempo_estimated: false }
+          : {}),
         notes: synced.notes,
         duration_seconds: Math.max(synced.durationSeconds, 0.5),
         analysis: {
@@ -1399,8 +1416,36 @@ export function ProjectStudioPage() {
           structure: nextStructure,
           playground_config: {
             ...((prev.analysis?.playground_config as Record<string, unknown> | undefined) || {}),
-            ...(updates.clefMode ? { clef_mode: updates.clefMode } : {}),
+            ...(normalizedUpdates.clefMode ? { clef_mode: normalizedUpdates.clefMode } : {}),
           },
+        },
+      }),
+      nextXml,
+    );
+  };
+
+  const handleTempoChange = (nextBpm: number, measureNumber?: number) => {
+    if (!scoreData || !musicxml) return;
+    const bpm = clampTempoBpm(nextBpm, scoreData.tempo_bpm || 120);
+    const firstMeasureNum = scoreStructure.measures[0]?.measureNumber ?? (scoreStructure.hasPickup ? 0 : 1);
+    const isOpeningTempo = measureNumber === undefined || measureNumber === firstMeasureNum;
+
+    if (isOpeningTempo) {
+      handlePlaygroundConfigChange({ tempoBpm: bpm });
+      return;
+    }
+
+    const nextXml = updateXmlTempoMarking(musicxml, bpm, { measureNumber }) ?? musicxml;
+    const nextStructure = extractScoreStructure(nextXml, scoreData.time_signature);
+    const synced = musicXmlToScoreNotes(nextXml, scoreData.tracks, scoreData.tempo_bpm || 120);
+    mutateScore(
+      (prev) => ({
+        ...prev,
+        notes: synced.notes,
+        duration_seconds: Math.max(synced.durationSeconds, 0.5),
+        analysis: {
+          ...prev.analysis,
+          structure: nextStructure,
         },
       }),
       nextXml,
@@ -2469,7 +2514,7 @@ export function ProjectStudioPage() {
                       isActiveTab={activeTab === "notation"}
                       metronomeSettings={metronomeSettings}
                       onMetronomeSettingsChange={handleMetronomeSettingsChange}
-                      onTempoChange={(nextBpm) => handlePlaygroundConfigChange({ tempoBpm: nextBpm })}
+                      onTempoChange={(nextBpm, measureNumber) => handleTempoChange(nextBpm, measureNumber)}
                       canUndo={undoStack.length > 0}
                       canRedo={redoStack.length > 0}
                       onUndo={handleUndo}

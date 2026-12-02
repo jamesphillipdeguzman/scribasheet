@@ -322,7 +322,17 @@ class MetronomeEngine {
 
   public updateStandalone(partial: Partial<Omit<StandaloneConfig, "mode">>): void {
     if (!this.session || this.session.mode !== "standalone") return;
+    const prevBpm = this.session.bpm;
+    const prevSubdivision = this.session.settings.subdivision;
     this.session = { ...this.session, ...partial };
+    if (
+      (partial.bpm !== undefined && partial.bpm !== prevBpm) ||
+      (partial.settings && partial.settings.subdivision !== prevSubdivision)
+    ) {
+      // Re-anchor beat grid when live BPM or subdivision changes so clicks track the new tempo immediately
+      this.standaloneStartPerfMs = performance.now();
+      this.lastScheduledStep = -1;
+    }
   }
 
   public startCountIn(config: Omit<CountInConfig, "mode">): void {

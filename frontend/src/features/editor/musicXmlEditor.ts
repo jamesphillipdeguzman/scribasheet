@@ -1,4 +1,5 @@
 import { buildMusicXmlTimeline, wholeNotesToTimeSec } from "@/features/editor/musicXmlTimeline";
+import { clampTempoBpm } from "@/features/editor/autoDurationUtils";
 import { applyAutomaticBeaming, applyAutomaticBeamingToDoc } from "@/features/editor/musicXmlBeaming";
 import { prepareDisplayMusicXml } from "@/features/editor/musicXmlNormalization";
 import {
@@ -1652,6 +1653,190 @@ export function applyKeySignatureToMusicXml(
   return { xml: serializeXmlDoc(doc), semitoneDelta };
 }
 
+export interface XmlTempoMarkingInfo {
+  measureNumber: number;
+  bpm: number;
+  beatUnit: string;
+  dotted: boolean;
+}
+
+const TEMPO_BEAT_UNIT_QUARTERS: Record<string, number> = {
+  whole: 4,
+  half: 2,
+  quarter: 1,
+  eighth: 0.5,
+  "16th": 0.25,
+  "32nd": 0.125,
+};
+
+function getTempoDirectionInfo(dirEl: Element): {
+  bpm: number;
+  beatUnit: string;
+  dotted: boolean;
+  unitQuarters: number;
+} | null {
+  const metEl = dirEl.getElementsByTagName("metronome")[0];
+  const soundEl = dirEl.getElementsByTagName("sound")[0];
+  const rawSound = soundEl?.getAttribute("tempo");
+  const beatUnit = (metEl?.getElementsByTagName("beat-unit")[0]?.textContent || "quarter")
+    .trim()
+    .toLowerCase();
+  const dotted = Boolean(metEl && metEl.getElementsByTagName("beat-unit-dot").length > 0);
+  let unitQuarters = TEMPO_BEAT_UNIT_QUARTERS[beatUnit] ?? 1;
+  if (dotted) unitQuarters *= 1.5;
+
+  if (rawSound) {
+    const parsed = Number.parseFloat(rawSound.trim());
+    if (Number.isFinite(parsed) && parsed > 0) {
+      return { bpm: clampTempoBpm(parsed), beatUnit, dotted, unitQuarters };
+    }
+  }
+  const perMinText = metEl?.getElementsByTagName("per-minute")[0]?.textContent;
+  if (perMinText) {
+    const parsed = Number.parseFloat(perMinText.trim());
+    if (Number.isFinite(parsed) && parsed > 0) {
+      return {
+        bpm: clampTempoBpm(parsed * unitQuarters),
+        beatUnit,
+        dotted,
+        unitQuarters,
+      };
+    }
+  }
+  return null;
+}
+
+/** Extract rendered tempo markings from the first MusicXML part cleanly. */
+export function extractTempoMarkingsFromXml(xmlStr: string | null | undefined): XmlTempoMarkingInfo[] {
+  if (!xmlStr) return [];
+  const doc = parseXmlDoc(xmlStr);
+  if (!doc) return [];
+  const firstPart = doc.getElementsByTagName("part")[0];
+  if (!firstPart) return [];
+
+  const result: XmlTempoMarkingInfo[] = [];
+  const measures = Array.from(firstPart.children).filter(
+    (c) => c.tagName.toLowerCase() === "measure",
+  );
+  for (let idx = 0; idx < measures.length; idx++) {
+    const mEl = measures[idx];
+    const measureNumber = getMeasureNumber(mEl, idx);
+    for (const child of Array.from(mEl.children)) {
+      if (child.tagName.toLowerCase() !== "direction") continue;
+      const info = getTempoDirectionInfo(child);
+      if (info) {
+        result.push({
+          measureNumber,
+          bpm: info.bpm,
+          beatUnit: info.beatUnit,
+          dotted: info.dotted,
+        });
+        break;
+      }
+    }
+  }
+  return result;
+}
+
+function applyTempoToTargetMeasure(doc: Document, targetMeasure: Element, rawBpm: number): void {
+  const bpm = clampTempoBpm(rawBpm);
+  const tempoDirs = Array.from(targetMeasure.children).filter(
+    (c) =>
+      c.tagName.toLowerCase() === "direction" &&
+      (c.getElementsByTagName("sound").length > 0 || c.getElementsByTagName("metronome").length > 0),
+  );
+  const existingTempoDir = tempoDirs.find((dir) => {
+    const soundEl = dir.getElementsByTagName("sound")[0];
+    return dir.getElementsByTagName("metronome").length > 0 || Boolean(soundEl?.getAttribute("tempo"));
+  });
+
+  if (existingTempoDir) {
+    const info = getTempoDirectionInfo(existingTempoDir);
+    const perMinBpm =
+      info && info.unitQuarters > 0 && Math.abs(info.unitQuarters - 1) > 0.001
+        ? clampTempoBpm(bpm / info.unitQuarters)
+        : bpm;
+
+    let metEl = existingTempoDir.getElementsByTagName("metronome")[0];
+    if (!metEl) {
+      const dirType = doc.createElement("direction-type");
+      metEl = doc.createElement("metronome");
+      metEl.setAttribute("parentheses", "no");
+      const buEl = doc.createElement("beat-unit");
+      buEl.textContent = "quarter";
+      metEl.appendChild(buEl);
+      dirType.appendChild(metEl);
+      existingTempoDir.insertBefore(dirType, existingTempoDir.firstChild);
+    }
+    setElementText(doc, metEl, "per-minute", String(perMinBpm));
+
+    let soundEl = existingTempoDir.getElementsByTagName("sound")[0];
+    if (!soundEl) {
+      soundEl = doc.createElement("sound");
+      existingTempoDir.appendChild(soundEl);
+    }
+    soundEl.setAttribute("tempo", String(bpm));
+    return;
+  }
+
+  const dir = doc.createElement("direction");
+  dir.setAttribute("placement", "above");
+  const dirType = doc.createElement("direction-type");
+  const metEl = doc.createElement("metronome");
+  metEl.setAttribute("parentheses", "no");
+  const beatUnitEl = doc.createElement("beat-unit");
+  beatUnitEl.textContent = "quarter";
+  const perMinEl = doc.createElement("per-minute");
+  perMinEl.textContent = String(bpm);
+  metEl.appendChild(beatUnitEl);
+  metEl.appendChild(perMinEl);
+  dirType.appendChild(metEl);
+  dir.appendChild(dirType);
+
+  const sound = doc.createElement("sound");
+  sound.setAttribute("tempo", String(bpm));
+  dir.appendChild(sound);
+
+  const mAttrs = Array.from(targetMeasure.children).find(
+    (c) => c.tagName.toLowerCase() === "attributes",
+  );
+  if (mAttrs) {
+    targetMeasure.insertBefore(dir, mAttrs.nextSibling);
+  } else {
+    targetMeasure.insertBefore(dir, targetMeasure.firstChild);
+  }
+}
+
+/**
+ * Update a single measure's MusicXML tempo marking (<sound tempo> and <metronome><per-minute>)
+ * without altering unrelated measures, notes, or durations.
+ */
+export function updateXmlTempoMarking(
+  xmlStr: string,
+  tempoBpm: number,
+  options?: { measureNumber?: number },
+): string | null {
+  const doc = parseXmlDoc(xmlStr);
+  if (!doc) return null;
+  const parts = Array.from(doc.getElementsByTagName("part"));
+  if (parts.length === 0) return null;
+
+  const firstPart = parts[0];
+  const measures = Array.from(firstPart.children).filter(
+    (c) => c.tagName.toLowerCase() === "measure",
+  );
+  if (measures.length === 0) return null;
+
+  let targetMeasure = measures[0];
+  if (options?.measureNumber !== undefined) {
+    const matched = measures.find((m, idx) => getMeasureNumber(m, idx) === options.measureNumber);
+    if (matched) targetMeasure = matched;
+  }
+
+  applyTempoToTargetMeasure(doc, targetMeasure, tempoBpm);
+  return serializeXmlDoc(doc);
+}
+
 export function updateXmlScoreHeader(
   xmlStr: string,
   options: {
@@ -1723,20 +1908,7 @@ export function updateXmlScoreHeader(
   }
 
   if (options.tempoBpm !== undefined) {
-    const bpm = Math.round(Math.max(30, Math.min(240, options.tempoBpm)));
-    const soundEl = doc.getElementsByTagName("sound")[0];
-    if (soundEl) {
-      soundEl.setAttribute("tempo", String(bpm));
-    } else {
-      const dir = doc.createElement("direction");
-      dir.setAttribute("placement", "above");
-      const sound = doc.createElement("sound");
-      sound.setAttribute("tempo", String(bpm));
-      dir.appendChild(sound);
-      m1.insertBefore(dir, attrs.nextSibling);
-    }
-    const perMin = doc.getElementsByTagName("per-minute")[0];
-    if (perMin) perMin.textContent = String(bpm);
+    applyTempoToTargetMeasure(doc, m1, options.tempoBpm);
   }
 
   if (options.clefMode !== undefined) {
@@ -3454,7 +3626,7 @@ export function mergeLiveMidiRecordingIntoXml(
   const divisions = ensurePartDivisionsAtLeast(doc, partEl, 0, 48);
   const { fifths } = getEffectiveDivisionsAndFifths(partEl, 0);
   const measureDivs = Math.max(1, Math.round(divisions * beats * (4 / beatType)));
-  const secPerBeat = 60 / Math.max(30, options.tempoBpm || 120);
+  const secPerBeat = 60 / Math.max(20, options.tempoBpm || 120);
   const divPerSec = divisions / secPerBeat;
 
   const stepDivs =
