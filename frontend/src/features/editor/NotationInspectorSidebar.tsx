@@ -30,6 +30,7 @@ import {
   type PendingOverflowWarning,
 } from "@/features/editor/MeasureMeterControl";
 import { type SnapGridMode } from "@/features/editor/midiRecordingUtils";
+import { formatMeasureRanges } from "@/features/editor/measureSelectionUtils";
 import {
   type EditableNoteType,
   type PlaygroundClefMode,
@@ -110,6 +111,7 @@ export interface NotationInspectorSidebarProps {
   activeVoice: "1" | "2";
   selectedTarget: XmlNoteTarget | null;
   selectedMeasureNumber: number | null;
+  selectedMeasures?: number[];
   noteInfo: XmlNoteInfo | null;
   chordSiblings: XmlNoteTarget[];
   onSelectTarget?: (target: XmlNoteTarget) => void;
@@ -128,6 +130,7 @@ export interface NotationInspectorSidebarProps {
   onTranspose: (semitones: number) => void;
   onAddMeasure: () => void;
   onDeleteMeasure: () => void;
+  onClearSelectedMeasures?: () => void;
   onCopyMeasure?: () => void;
   onPasteMeasure?: () => void;
   canPasteMeasure?: boolean;
@@ -182,6 +185,7 @@ export function NotationInspectorSidebar({
   activeVoice,
   selectedTarget,
   selectedMeasureNumber,
+  selectedMeasures = [],
   noteInfo,
   chordSiblings,
   onSelectTarget,
@@ -198,6 +202,7 @@ export function NotationInspectorSidebar({
   onTranspose,
   onAddMeasure,
   onDeleteMeasure,
+  onClearSelectedMeasures,
   onCopyMeasure,
   onPasteMeasure,
   canPasteMeasure = false,
@@ -1039,6 +1044,21 @@ export function NotationInspectorSidebar({
                   </div>
                 </div>
               </div>
+            ) : selectedMeasures.length > 1 ? (
+              <div
+                data-testid="inspector-multi-measure-card"
+                className="rounded-lg border border-violet-300/70 bg-violet-50/70 p-2.5 space-y-1 dark:border-violet-500/30 dark:bg-violet-500/10"
+              >
+                <div className="text-[10px] font-semibold uppercase tracking-wider text-violet-700 dark:text-violet-300">
+                  Selected Measures
+                </div>
+                <div className="text-sm font-bold text-stone-950 dark:text-white">
+                  Measures {formatMeasureRanges(selectedMeasures)} ({selectedMeasures.length} bars)
+                </div>
+                <div className="text-[11px] text-stone-600 dark:text-[#C4C4D4]">
+                  Delete/Backspace to clear contents • Ctrl/Cmd+Delete or - Bar to remove
+                </div>
+              </div>
             ) : selectedMeasureNumber !== null ? (
               <div className="rounded-lg border border-stone-300 bg-white p-2.5 dark:border-[#27273A] dark:bg-[#181825]">
                 <div className="text-[10px] font-semibold uppercase tracking-wider text-stone-500 dark:text-[#A1A1AA]">
@@ -1132,19 +1152,49 @@ export function NotationInspectorSidebar({
                 </button>
                 <button
                   type="button"
-                  disabled={effectiveLocked || (!hasSelection && selectedMeasureNumber === null)}
+                  disabled={
+                    effectiveLocked ||
+                    (!hasSelection && selectedMeasureNumber === null && selectedMeasures.length === 0)
+                  }
                   aria-label="Delete measure"
-                  title="Delete selected measure (Delete / Backspace)"
+                  title={
+                    selectedMeasures.length > 1
+                      ? `Remove ${selectedMeasures.length} selected measures (Ctrl/Cmd+Delete)`
+                      : "Delete selected measure (Ctrl/Cmd+Delete / Backspace)"
+                  }
                   onClick={onDeleteMeasure}
                   className={`inline-flex items-center justify-center gap-1 rounded border px-2 py-1 text-[11px] font-medium transition-colors ${
-                    effectiveLocked || (!hasSelection && selectedMeasureNumber === null)
-                      ? "cursor-not-allowed border-stone-200 bg-stone-100 text-stone-400 dark:border-white/10 dark:bg-white/5 dark:text-slate-600"
+                    effectiveLocked ||
+                    (!hasSelection && selectedMeasureNumber === null && selectedMeasures.length === 0)
+                      ? "cursor-not-allowed border-stone-200 bg-stone-100 text-stone-500 dark:border-white/10 dark:bg-white/5 dark:text-slate-600"
                       : "border-red-300 bg-white text-red-800 hover:bg-red-50 dark:border-red-500/35 dark:bg-red-500/15 dark:text-red-300 dark:hover:bg-red-500/25"
                   }`}
                 >
-                  <Trash2 className="h-3 w-3" /> Bar
+                  <Trash2 className="h-3 w-3" />{" "}
+                  {selectedMeasures.length > 1 ? `Bar (${selectedMeasures.length})` : "Bar"}
                 </button>
               </div>
+
+              {onClearSelectedMeasures && (
+                <button
+                  type="button"
+                  data-testid="inspector-clear-measures-btn"
+                  disabled={
+                    effectiveLocked ||
+                    (!hasSelection && selectedMeasureNumber === null && selectedMeasures.length === 0)
+                  }
+                  aria-label="Clear selected measures"
+                  title="Replace contents with whole-measure rests while preserving signatures and tempo"
+                  onClick={onClearSelectedMeasures}
+                  className={`${chipBtn(
+                    false,
+                    effectiveLocked ||
+                      (!hasSelection && selectedMeasureNumber === null && selectedMeasures.length === 0),
+                  )} w-full`}
+                >
+                  Clear Selected {selectedMeasures.length > 1 ? `(${selectedMeasures.length} bars)` : "Bar"}
+                </button>
+              )}
 
               {(onCopyMeasure || onPasteMeasure) && (
                 <div className="grid grid-cols-2 gap-1.5">

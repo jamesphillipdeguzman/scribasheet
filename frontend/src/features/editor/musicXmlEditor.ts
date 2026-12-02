@@ -3545,7 +3545,22 @@ function clearMeasureToFullMeasureRests(
   recomputePartAccidentals(doc, partEl);
 }
 
-export function deleteMeasureFromAllParts(xmlStr: string, measureNumber: number): string | null {
+function stripCrossBarTieBoundary(measureEl: Element, tieType: "start" | "stop"): void {
+  for (const t of Array.from(measureEl.getElementsByTagName("tie"))) {
+    if (t.getAttribute("type") === tieType) t.parentNode?.removeChild(t);
+  }
+  for (const t of Array.from(measureEl.getElementsByTagName("tied"))) {
+    if (t.getAttribute("type") === tieType) t.parentNode?.removeChild(t);
+  }
+}
+
+export function deleteMeasuresFromAllParts(
+  xmlStr: string,
+  measureNumbers: number[],
+): string | null {
+  const measureSet = new Set(measureNumbers);
+  if (measureSet.size === 0) return null;
+
   const doc = parseXmlDoc(xmlStr);
   if (!doc) return null;
 
@@ -3558,54 +3573,84 @@ export function deleteMeasureFromAllParts(xmlStr: string, measureNumber: number)
     const measures = Array.from(partEl.getElementsByTagName("measure"));
     if (measures.length === 0) continue;
 
-    const delIdx = measures.findIndex((m, idx) => getMeasureNumber(m, idx) === measureNumber);
-    if (delIdx < 0) continue;
+    const delIndices: number[] = [];
+    measures.forEach((m, idx) => {
+      if (measureSet.has(getMeasureNumber(m, idx))) {
+        delIndices.push(idx);
+      }
+    });
+    if (delIndices.length === 0) continue;
 
-    if (measures.length === 1) {
-      clearMeasureToFullMeasureRests(doc, partEl, measures[0], 0);
+    const delSet = new Set(delIndices);
+
+    if (delIndices.length >= measures.length) {
+      // All measures selected: retain Measure 1 with valid whole-measure rests and metadata
+      const surviving = measures[0];
+      const lastBarline = Array.from(measures[measures.length - 1].children).find(
+        (c) => c.tagName.toLowerCase() === "barline" && c.getAttribute("location") === "right",
+      );
+      if (measures[1]) {
+        mergeInitialAttributesIntoMeasure(doc, measures[1], surviving);
+        migrateInitialTempoDirections(measures[1], surviving);
+      }
+      surviving.removeAttribute("implicit");
+      surviving.setAttribute("number", "1");
+      for (let i = 1; i < measures.length; i++) {
+        partEl.removeChild(measures[i]);
+      }
+      clearMeasureToFullMeasureRests(doc, partEl, surviving, 0);
+      if (lastBarline && surviving.getElementsByTagName("barline").length === 0) {
+        surviving.appendChild(lastBarline.cloneNode(true));
+      }
+      renumberPartMeasures(partEl);
+      recomputePartAccidentals(doc, partEl);
       mutated = true;
       continue;
     }
 
-    const removed = measures[delIdx];
-    if (delIdx === 0 && measures[1]) {
-      mergeInitialAttributesIntoMeasure(doc, removed, measures[1]);
-      migrateInitialTempoDirections(removed, measures[1]);
+    const firstRemainingIdx = measures.findIndex((_, idx) => !delSet.has(idx));
+    if (firstRemainingIdx < 0) continue;
+
+    // Migrate leading Measure 1 (and any earlier removed bars) metadata into new first measure
+    if (delSet.has(0)) {
+      const targetFirst = measures[firstRemainingIdx];
+      for (let i = firstRemainingIdx - 1; i >= 0; i--) {
+        if (!delSet.has(i)) continue;
+        mergeInitialAttributesIntoMeasure(doc, measures[i], targetFirst);
+        migrateInitialTempoDirections(measures[i], targetFirst);
+      }
+      targetFirst.removeAttribute("implicit");
     }
 
-    // Preserve final barline if deleting the last measure
-    const removedBarline = Array.from(removed.children).find(
-      (c) => c.tagName.toLowerCase() === "barline" && c.getAttribute("location") === "right",
-    );
+    // Preserve final barline if the last measure is among those deleted
+    const lastIdx = measures.length - 1;
+    const removedLastBarline = delSet.has(lastIdx)
+      ? Array.from(measures[lastIdx].children).find(
+          (c) => c.tagName.toLowerCase() === "barline" && c.getAttribute("location") === "right",
+        )
+      : undefined;
 
-    // Clear orphaned cross-bar ties on adjacent measures
-    if (delIdx > 0) {
-      for (const t of Array.from(measures[delIdx - 1].getElementsByTagName("tie"))) {
-        if (t.getAttribute("type") === "start") t.parentNode?.removeChild(t);
+    // Clear orphaned cross-bar ties on surviving measures adjacent to removed measures
+    for (let i = 0; i < measures.length; i++) {
+      if (delSet.has(i)) continue;
+      if (i + 1 < measures.length && delSet.has(i + 1)) {
+        stripCrossBarTieBoundary(measures[i], "start");
       }
-      for (const t of Array.from(measures[delIdx - 1].getElementsByTagName("tied"))) {
-        if (t.getAttribute("type") === "start") t.parentNode?.removeChild(t);
-      }
-    }
-    if (delIdx + 1 < measures.length) {
-      for (const t of Array.from(measures[delIdx + 1].getElementsByTagName("tie"))) {
-        if (t.getAttribute("type") === "stop") t.parentNode?.removeChild(t);
-      }
-      for (const t of Array.from(measures[delIdx + 1].getElementsByTagName("tied"))) {
-        if (t.getAttribute("type") === "stop") t.parentNode?.removeChild(t);
+      if (i - 1 >= 0 && delSet.has(i - 1)) {
+        stripCrossBarTieBoundary(measures[i], "stop");
       }
     }
 
-    partEl.removeChild(removed);
-    if (delIdx === 0 && measures[1]) {
-      measures[1].removeAttribute("implicit");
+    for (const delIdx of delIndices) {
+      partEl.removeChild(measures[delIdx]);
     }
+
     renumberPartMeasures(partEl);
     const remaining = Array.from(partEl.getElementsByTagName("measure"));
-    if (removedBarline && remaining.length > 0) {
+    if (removedLastBarline && remaining.length > 0) {
       const newLast = remaining[remaining.length - 1];
       if (newLast.getElementsByTagName("barline").length === 0) {
-        newLast.appendChild(removedBarline.cloneNode(true));
+        newLast.appendChild(removedLastBarline.cloneNode(true));
       }
     }
     recomputePartAccidentals(doc, partEl);
@@ -3615,7 +3660,17 @@ export function deleteMeasureFromAllParts(xmlStr: string, measureNumber: number)
   return mutated ? serializeXmlDoc(doc) : null;
 }
 
-export function clearMeasureInAllParts(xmlStr: string, measureNumber: number): string | null {
+export function deleteMeasureFromAllParts(xmlStr: string, measureNumber: number): string | null {
+  return deleteMeasuresFromAllParts(xmlStr, [measureNumber]);
+}
+
+export function clearMeasuresInAllParts(
+  xmlStr: string,
+  measureNumbers: number[],
+): string | null {
+  const measureSet = new Set(measureNumbers);
+  if (measureSet.size === 0) return null;
+
   const doc = parseXmlDoc(xmlStr);
   if (!doc) return null;
 
@@ -3625,13 +3680,39 @@ export function clearMeasureInAllParts(xmlStr: string, measureNumber: number): s
   let mutated = false;
   for (const partEl of parts) {
     const measures = Array.from(partEl.getElementsByTagName("measure"));
-    const idx = measures.findIndex((m, i) => getMeasureNumber(m, i) === measureNumber);
-    if (idx < 0) continue;
-    clearMeasureToFullMeasureRests(doc, partEl, measures[idx], idx);
+    if (measures.length === 0) continue;
+
+    const clearedIndices = new Set<number>();
+    measures.forEach((m, i) => {
+      if (measureSet.has(getMeasureNumber(m, i))) {
+        clearedIndices.add(i);
+      }
+    });
+    if (clearedIndices.size === 0) continue;
+
+    for (const i of clearedIndices) {
+      clearMeasureToFullMeasureRests(doc, partEl, measures[i], i);
+    }
+
+    for (let i = 0; i < measures.length; i++) {
+      if (clearedIndices.has(i)) continue;
+      if (i + 1 < measures.length && clearedIndices.has(i + 1)) {
+        stripCrossBarTieBoundary(measures[i], "start");
+      }
+      if (i - 1 >= 0 && clearedIndices.has(i - 1)) {
+        stripCrossBarTieBoundary(measures[i], "stop");
+      }
+    }
+
+    recomputePartAccidentals(doc, partEl);
     mutated = true;
   }
 
   return mutated ? serializeXmlDoc(doc) : null;
+}
+
+export function clearMeasureInAllParts(xmlStr: string, measureNumber: number): string | null {
+  return clearMeasuresInAllParts(xmlStr, [measureNumber]);
 }
 
 function isMusicalClipboardNode(el: Element): boolean {

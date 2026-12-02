@@ -46,14 +46,22 @@ import {
   parseTempoInput,
 } from "@/features/editor/autoDurationUtils";
 import {
+  computeContiguousMeasureRange,
+  formatMeasureRanges,
+  normalizeMeasureSelectionOrder,
+  rectsIntersect,
+  toggleMeasureInSelection,
+} from "@/features/editor/measureSelectionUtils";
+import {
   addChordToneToXmlNote,
   addMeasureToAllParts,
   clampMeasureNumberToXml,
-  clearMeasureInAllParts,
+  clearMeasuresInAllParts,
   computeDiatonicDragPitch,
   convertXmlNoteToRest,
   cycleChordSelectionTarget,
   deleteMeasureFromAllParts,
+  deleteMeasuresFromAllParts,
   deleteXmlNote,
   type DiatonicPitchResult,
   type EditableNoteType,
@@ -443,7 +451,22 @@ export const SheetMusicViewer = memo(function SheetMusicViewer({
   const [selectedMeasureNumber, setSelectedMeasureNumber] = useState<number | null>(null);
   const selectedMeasureNumberRef = useRef<number | null>(null);
   selectedMeasureNumberRef.current = selectedMeasureNumber;
-  const [selectedMeasureRect, setSelectedMeasureRect] = useState<MeasureBoundingRect | null>(null);
+  const [selectedMeasures, setSelectedMeasures] = useState<number[]>([]);
+  const selectedMeasuresRef = useRef<number[]>([]);
+  selectedMeasuresRef.current = selectedMeasures;
+  const [selectionAnchorMeasure, setSelectionAnchorMeasure] = useState<number | null>(null);
+  const selectionAnchorMeasureRef = useRef<number | null>(null);
+  selectionAnchorMeasureRef.current = selectionAnchorMeasure;
+  const [selectionFocusMeasure, setSelectionFocusMeasure] = useState<number | null>(null);
+  const selectionFocusMeasureRef = useRef<number | null>(null);
+  selectionFocusMeasureRef.current = selectionFocusMeasure;
+  const [selectedMeasureRects, setSelectedMeasureRects] = useState<MeasureBoundingRect[]>([]);
+  const [marqueeRect, setMarqueeRect] = useState<{
+    left: number;
+    top: number;
+    width: number;
+    height: number;
+  } | null>(null);
   const [popoverResetTick, setPopoverResetTick] = useState(0);
   const [pendingOverflow, setPendingOverflow] = useState<PendingOverflowWarning | null>(null);
   const [sidebarOpen, setSidebarOpen] = useState<boolean>(
@@ -457,7 +480,48 @@ export const SheetMusicViewer = memo(function SheetMusicViewer({
     () => new Set<PaletteAccordionSection>(["time", "repeats"]),
   );
   const [copiedMeasureXml, setCopiedMeasureXml] = useState<string | null>(null);
-  const [allMeasuresSelected, setAllMeasuresSelected] = useState<boolean>(false);
+  const musicxmlRef = useRef(musicxml);
+  musicxmlRef.current = musicxml;
+
+  const setMeasureSelection = useCallback(
+    (measures: number[], anchor: number | null, focus?: number | null) => {
+      const currentXml =
+        authoritativeXmlRef.current ?? resolvedXmlRef.current ?? musicxmlRef.current ?? "";
+      const orderedMeasures = currentXml ? getMusicXmlMeasureNumbers(currentXml) : [];
+      const normalized =
+        orderedMeasures.length > 0
+          ? normalizeMeasureSelectionOrder(orderedMeasures, measures)
+          : Array.from(new Set(measures));
+      const resolvedFocus =
+        normalized.length > 0
+          ? focus !== undefined && focus !== null && normalized.includes(focus)
+            ? focus
+            : normalized[normalized.length - 1]
+          : null;
+      const resolvedAnchor =
+        normalized.length > 0
+          ? anchor !== null && normalized.includes(anchor)
+            ? anchor
+            : normalized[0]
+          : null;
+
+      selectedMeasuresRef.current = normalized;
+      selectionAnchorMeasureRef.current = resolvedAnchor;
+      selectionFocusMeasureRef.current = resolvedFocus;
+      selectedMeasureNumberRef.current = resolvedFocus;
+
+      setSelectedMeasures(normalized);
+      setSelectionAnchorMeasure(resolvedAnchor);
+      setSelectionFocusMeasure(resolvedFocus);
+      setSelectedMeasureNumber(resolvedFocus);
+
+      const measureSet = new Set(normalized);
+      setSelectedMeasureRects(
+        measureRectsRef.current.filter((r) => measureSet.has(r.measureNumber)),
+      );
+    },
+    [],
+  );
 
   const prevEditModeForSidebarRef = useRef(editMode);
   useEffect(() => {
@@ -547,6 +611,16 @@ export const SheetMusicViewer = memo(function SheetMusicViewer({
     stepDelta: number;
     previewPitch: DiatonicPitchResult;
   }
+  interface MeasureMarqueeSession {
+    pointerId: number;
+    startX: number;
+    startY: number;
+    startMeasureNumber: number | null;
+    additive: boolean;
+    baseMeasures: number[];
+    moved: boolean;
+  }
+  const measureDragSessionRef = useRef<MeasureMarqueeSession | null>(null);
   const dragSessionRef = useRef<DragSession | null>(null);
   const suppressNextClickRef = useRef(false);
   const activePreviewPitchRef = useRef<number | null>(null);
@@ -625,10 +699,8 @@ export const SheetMusicViewer = memo(function SheetMusicViewer({
     if (!musicxml || !musicxml.trim() || !validationXml) {
       clearSelectedHighlight();
       selectedTargetRef.current = null;
-      selectedMeasureNumberRef.current = null;
       setSelectedTarget(null);
-      setSelectedMeasureNumber(null);
-      setSelectedMeasureRect(null);
+      setMeasureSelection([], null, null);
       return;
     }
 
@@ -639,28 +711,37 @@ export const SheetMusicViewer = memo(function SheetMusicViewer({
     );
     if (revalidated.target) {
       selectedTargetRef.current = revalidated.target;
-      selectedMeasureNumberRef.current = null;
       setSelectedTarget(revalidated.target);
-      setSelectedMeasureNumber(null);
-      setSelectedMeasureRect(null);
+      setMeasureSelection([], null, null);
+    } else if (selectedMeasuresRef.current.length > 0) {
+      clearSelectedHighlight();
+      selectedTargetRef.current = null;
+      setSelectedTarget(null);
+      const validNums = getMusicXmlMeasureNumbers(validationXml);
+      const retained = normalizeMeasureSelectionOrder(validNums, selectedMeasuresRef.current);
+      if (retained.length > 0) {
+        setMeasureSelection(
+          retained,
+          selectionAnchorMeasureRef.current,
+          selectionFocusMeasureRef.current,
+        );
+      } else if (revalidated.measureNumber !== null) {
+        setMeasureSelection([revalidated.measureNumber], revalidated.measureNumber, revalidated.measureNumber);
+      } else {
+        setMeasureSelection([], null, null);
+      }
     } else if (revalidated.measureNumber !== null) {
       clearSelectedHighlight();
       selectedTargetRef.current = null;
-      selectedMeasureNumberRef.current = revalidated.measureNumber;
       setSelectedTarget(null);
-      setSelectedMeasureNumber(revalidated.measureNumber);
-      setSelectedMeasureRect(
-        measureRectsRef.current.find((r) => r.measureNumber === revalidated.measureNumber) ?? null,
-      );
+      setMeasureSelection([revalidated.measureNumber], revalidated.measureNumber, revalidated.measureNumber);
     } else {
       clearSelectedHighlight();
       selectedTargetRef.current = null;
-      selectedMeasureNumberRef.current = null;
       setSelectedTarget(null);
-      setSelectedMeasureNumber(null);
-      setSelectedMeasureRect(null);
+      setMeasureSelection([], null, null);
     }
-  }, [musicxml]);
+  }, [musicxml, setMeasureSelection]);
 
   useEffect(() => {
     if (!onSelectionStatusChange) return;
@@ -669,6 +750,7 @@ export const SheetMusicViewer = memo(function SheetMusicViewer({
     const text = formatNotationSelectionReadout({
       selectedTarget,
       selectedMeasureNumber,
+      selectedMeasures,
       currentDuration: noteInfo?.durationType ?? activeDuration,
       currentDotted: noteInfo ? noteInfo.dotted : activeDotted,
       keyFifths,
@@ -678,6 +760,7 @@ export const SheetMusicViewer = memo(function SheetMusicViewer({
     onSelectionStatusChange,
     selectedTarget,
     selectedMeasureNumber,
+    selectedMeasures,
     authoritativeXml,
     resolvedXml,
     musicxml,
@@ -1433,7 +1516,7 @@ export const SheetMusicViewer = memo(function SheetMusicViewer({
                 }>;
               }>;
             };
-            if (!gm || !Array.isArray(gm.staffEntries)) continue;
+            if (!gm) continue;
             const mNum = gm.MeasureNumber ?? gm.parentSourceMeasure?.MeasureNumber ?? mIdx + 1;
             const staffLoc = staffMapping[sIdx] ?? { partIndex: sIdx, staffNumber: 1 };
             const gmShape = (gm as unknown as {
@@ -1467,6 +1550,7 @@ export const SheetMusicViewer = memo(function SheetMusicViewer({
                 measureBoundsMap.set(mNum, { measureIndex: mIdx, minX: rx, minY: ry, maxX: rx2, maxY: ry2 });
               }
             }
+            if (!Array.isArray(gm.staffEntries)) continue;
             let detectedSpacingPx = 10 * zoom;
             const staffLines = gmShape?.staffLines;
             if (Array.isArray(staffLines) && staffLines.length >= 2) {
@@ -1956,11 +2040,13 @@ export const SheetMusicViewer = memo(function SheetMusicViewer({
       width: Math.max(12, b.maxX - b.minX),
       height: Math.max(24, b.maxY - b.minY),
     }));
-    const activeMeasureNum = selectedMeasureNumberRef.current;
-    if (activeMeasureNum !== null) {
-      setSelectedMeasureRect(
-        measureRectsRef.current.find((r) => r.measureNumber === activeMeasureNum) ?? null,
+    const activeMeasuresSet = new Set(selectedMeasuresRef.current);
+    if (activeMeasuresSet.size > 0) {
+      setSelectedMeasureRects(
+        measureRectsRef.current.filter((r) => activeMeasuresSet.has(r.measureNumber)),
       );
+    } else {
+      setSelectedMeasureRects([]);
     }
     renderedEventsRef.current = Array.from(eventBuckets.values()).sort(
       (a, b) => a.onsetSec - b.onsetSec,
@@ -2014,8 +2100,8 @@ export const SheetMusicViewer = memo(function SheetMusicViewer({
     tempoHitboxesRef.current = [];
     staffLineSpacingMapRef.current = new Map();
     measureRectsRef.current = [];
-    setSelectedMeasureNumber(null);
-    setSelectedMeasureRect(null);
+    setMeasureSelection([], null, null);
+    setMarqueeRect(null);
     setInlineChordSession(null);
     setInlineLyricSession(null);
     setInlineTempoSession(null);
@@ -2025,7 +2111,7 @@ export const SheetMusicViewer = memo(function SheetMusicViewer({
     lastCursorWholeRef.current = -1;
     lastSnapshotIdxRef.current = -1;
     lastFollowedSystemRef.current = -1;
-  }, []);
+  }, [setMeasureSelection]);
 
   useEffect(() => {
     const gen = ++osmdRenderGenRef.current;
@@ -2313,36 +2399,72 @@ export const SheetMusicViewer = memo(function SheetMusicViewer({
     }
   }, [historyActionTick, isActiveTab, restoreScoreContainerFocus]);
 
-  const commitMeasureDeleteOrClear = useCallback(
-    (targetMeasure: number): boolean => {
+  const commitBatchMeasureClear = useCallback(
+    (targetMeasures: number[]): boolean => {
       const currentXml = authoritativeXmlRef.current ?? resolvedXmlRef.current ?? musicxml;
-      if (!currentXml || !onMusicXmlChange) return false;
-      const prevCount = getMusicXmlMeasureNumbers(currentXml).length;
-      const nextXml = deleteMeasureFromAllParts(currentXml, targetMeasure);
+      if (!currentXml || !onMusicXmlChange || targetMeasures.length === 0) return false;
+      const validNums = getMusicXmlMeasureNumbers(currentXml);
+      const normalized = normalizeMeasureSelectionOrder(validNums, targetMeasures);
+      if (normalized.length === 0) return false;
+      const nextXml = clearMeasuresInAllParts(currentXml, normalized);
       if (!nextXml) return false;
-      const nextMeasure = clampMeasureNumberToXml(nextXml, targetMeasure);
       clearSelectedHighlight();
       selectedTargetRef.current = null;
-      selectedMeasureNumberRef.current = nextMeasure;
-      setSelectedMeasureNumber(nextMeasure);
-      setSelectedMeasureRect(
-        nextMeasure !== null
-          ? measureRectsRef.current.find((r) => r.measureNumber === nextMeasure) ?? null
-          : null,
-      );
+      setMeasureSelection(normalized, selectionAnchorMeasureRef.current ?? normalized[0], selectionFocusMeasureRef.current ?? normalized[normalized.length - 1]);
       const meta = {
         chordsModified: /<harmony\b/i.test(currentXml),
         lyricsModified: /<lyric\b/i.test(currentXml),
       };
-      applyXmlEdit(
-        nextXml,
-        null,
-        prevCount <= 1 ? `Cleared Measure ${targetMeasure}` : `Deleted Measure ${targetMeasure}`,
-        meta,
-      );
+      const statusMsg =
+        normalized.length > 1
+          ? `Cleared Measures ${formatMeasureRanges(normalized)} (${normalized.length} bars)`
+          : `Cleared Measure ${normalized[0]}`;
+      applyXmlEdit(nextXml, null, statusMsg, meta);
       return true;
     },
-    [applyXmlEdit, musicxml, onMusicXmlChange],
+    [applyXmlEdit, musicxml, onMusicXmlChange, setMeasureSelection],
+  );
+
+  const commitBatchMeasureRemove = useCallback(
+    (targetMeasures: number[]): boolean => {
+      const currentXml = authoritativeXmlRef.current ?? resolvedXmlRef.current ?? musicxml;
+      if (!currentXml || !onMusicXmlChange || targetMeasures.length === 0) return false;
+      const validNums = getMusicXmlMeasureNumbers(currentXml);
+      const normalized = normalizeMeasureSelectionOrder(validNums, targetMeasures);
+      if (normalized.length === 0) return false;
+      const prevCount = validNums.length;
+      const nextXml = deleteMeasuresFromAllParts(currentXml, normalized);
+      if (!nextXml) return false;
+      const fallbackPivot = Math.min(...normalized);
+      const nextMeasure = clampMeasureNumberToXml(nextXml, fallbackPivot);
+      clearSelectedHighlight();
+      selectedTargetRef.current = null;
+      if (nextMeasure !== null) {
+        setMeasureSelection([nextMeasure], nextMeasure, nextMeasure);
+      } else {
+        setMeasureSelection([], null, null);
+      }
+      const meta = {
+        chordsModified: /<harmony\b/i.test(currentXml),
+        lyricsModified: /<lyric\b/i.test(currentXml),
+      };
+      const statusMsg =
+        prevCount <= normalized.length
+          ? "Cleared score to empty Measure 1"
+          : normalized.length > 1
+            ? `Removed Measures ${formatMeasureRanges(normalized)} (${normalized.length} bars)`
+            : prevCount <= 1
+              ? `Cleared Measure ${normalized[0]}`
+              : `Deleted Measure ${normalized[0]}`;
+      applyXmlEdit(nextXml, null, statusMsg, meta);
+      return true;
+    },
+    [applyXmlEdit, musicxml, onMusicXmlChange, setMeasureSelection],
+  );
+
+  const commitMeasureDeleteOrClear = useCallback(
+    (targetMeasure: number): boolean => commitBatchMeasureRemove([targetMeasure]),
+    [commitBatchMeasureRemove],
   );
 
   const activeXmlValue = authoritativeXml ?? resolvedXml ?? musicxml ?? "";
@@ -2400,33 +2522,58 @@ export const SheetMusicViewer = memo(function SheetMusicViewer({
     if (!currentXml) return;
     const nums = getMusicXmlMeasureNumbers(currentXml);
     if (nums.length === 0) return;
-    setAllMeasuresSelected(true);
-    if (selectedMeasureNumberRef.current === null) {
-      const firstNum = nums[0];
-      selectedMeasureNumberRef.current = firstNum;
-      setSelectedMeasureNumber(firstNum);
+    clearSelectedHighlight();
+    selectedTargetRef.current = null;
+    setSelectedTarget(null);
+    setMeasureSelection(nums, nums[0], nums[nums.length - 1]);
+    setPaletteStatusMsg(
+      nums.length > 1
+        ? `Selected: Measures ${formatMeasureRanges(nums)} (${nums.length} bars)`
+        : `Selected: Measure ${nums[0]}`,
+    );
+  }, [musicxml, setMeasureSelection]);
+
+  const handleClearSelectedMeasures = useCallback(() => {
+    const measures =
+      selectedMeasuresRef.current.length > 0
+        ? selectedMeasuresRef.current
+        : selectedTargetRef.current
+          ? [selectedTargetRef.current.measureNumber]
+          : selectedMeasureNumberRef.current !== null
+            ? [selectedMeasureNumberRef.current]
+            : [];
+    if (measures.length === 0) return;
+    if (commitBatchMeasureClear(measures)) {
+      restoreScoreContainerFocus();
     }
-    setPaletteStatusMsg(`All ${nums.length} measure${nums.length === 1 ? "" : "s"} selected.`);
-  }, [musicxml]);
+  }, [commitBatchMeasureClear, restoreScoreContainerFocus]);
+
+  const handleRemoveSelectedMeasures = useCallback(() => {
+    const measures =
+      selectedMeasuresRef.current.length > 0
+        ? selectedMeasuresRef.current
+        : selectedTargetRef.current
+          ? [selectedTargetRef.current.measureNumber]
+          : selectedMeasureNumberRef.current !== null
+            ? [selectedMeasureNumberRef.current]
+            : [];
+    if (measures.length === 0) return;
+    if (commitBatchMeasureRemove(measures)) {
+      restoreScoreContainerFocus();
+    }
+  }, [commitBatchMeasureRemove, restoreScoreContainerFocus]);
 
   const handleDeleteCurrentSelection = useCallback(() => {
     const currentXml = authoritativeXmlRef.current ?? resolvedXmlRef.current ?? musicxml;
     if (!currentXml) return;
-    if (allMeasuresSelected) {
-      const nums = getMusicXmlMeasureNumbers(currentXml);
-      let workingXml = currentXml;
-      for (const mNum of nums) {
-        const cleared = clearMeasureInAllParts(workingXml, mNum);
-        if (cleared) workingXml = cleared;
+    if (selectedMeasuresRef.current.length > 1) {
+      if (commitBatchMeasureClear(selectedMeasuresRef.current)) {
+        restoreScoreContainerFocus();
       }
-      setAllMeasuresSelected(false);
-      clearSelectedHighlight();
-      selectedTargetRef.current = null;
-      applyXmlEdit(workingXml, null, "Cleared all selected measures.");
       return;
     }
     const curTarget = selectedTargetRef.current;
-    const curMeasure = selectedMeasureNumberRef.current;
+    const curMeasure = selectedMeasuresRef.current[0] ?? selectedMeasureNumberRef.current;
     if (curTarget) {
       const revalidated = revalidateSelectionForXml(currentXml, curTarget, null);
       const effectiveTarget = revalidated.target;
@@ -2446,7 +2593,13 @@ export const SheetMusicViewer = memo(function SheetMusicViewer({
         commitMeasureDeleteOrClear(clampedMeasure);
       }
     }
-  }, [allMeasuresSelected, applyXmlEdit, clearSelectedHighlight, commitMeasureDeleteOrClear, musicxml]);
+  }, [
+    applyXmlEdit,
+    commitBatchMeasureClear,
+    commitMeasureDeleteOrClear,
+    musicxml,
+    restoreScoreContainerFocus,
+  ]);
 
   const handleAddTempoMarking = useCallback(() => {
     const measureNum =
@@ -3007,9 +3160,33 @@ export const SheetMusicViewer = memo(function SheetMusicViewer({
         }
       }
       if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && lower === "a") {
-        if (scrollContainerRef.current?.contains(targetEl) || targetEl === document.body) {
+        if (
+          scrollContainerRef.current?.contains(targetEl) ||
+          targetEl === scrollContainerRef.current ||
+          targetEl === document.body
+        ) {
           e.preventDefault();
           handleSelectAllMeasures();
+          return;
+        }
+      }
+      if (
+        (e.ctrlKey || e.metaKey) &&
+        !e.altKey &&
+        !e.shiftKey &&
+        (e.key === "Delete" || e.key === "Backspace")
+      ) {
+        const targetList =
+          selectedMeasuresRef.current.length > 0
+            ? selectedMeasuresRef.current
+            : selectedTargetRef.current
+              ? [selectedTargetRef.current.measureNumber]
+              : selectedMeasureNumberRef.current !== null
+                ? [selectedMeasureNumberRef.current]
+                : [];
+        if (targetList.length > 0) {
+          e.preventDefault();
+          commitBatchMeasureRemove(targetList);
           return;
         }
       }
@@ -3079,9 +3256,7 @@ export const SheetMusicViewer = memo(function SheetMusicViewer({
             selectedTargetRef.current = cycled;
             setSelectedTarget(cycled);
             lastEnteredTargetRef.current = null;
-            selectedMeasureNumberRef.current = null;
-            setSelectedMeasureNumber(null);
-            setSelectedMeasureRect(null);
+            setMeasureSelection([], null, null);
             if (cycled.pitchMidi !== null) {
               lastEnteredMidiRef.current = cycled.pitchMidi;
               midiSynth.auditionNotes([cycled.pitchMidi]);
@@ -3234,24 +3409,55 @@ export const SheetMusicViewer = memo(function SheetMusicViewer({
         setRestInputMode((v) => !v);
         return;
       }
+      if (
+        e.shiftKey &&
+        !e.ctrlKey &&
+        !e.metaKey &&
+        !e.altKey &&
+        (e.key === "ArrowLeft" || e.key === "ArrowRight") &&
+        selectedMeasuresRef.current.length > 0 &&
+        !selectedTargetRef.current
+      ) {
+        const nums = getMusicXmlMeasureNumbers(currentXml);
+        if (nums.length > 0) {
+          e.preventDefault();
+          const curFocus =
+            selectionFocusMeasureRef.current ??
+            selectedMeasuresRef.current[selectedMeasuresRef.current.length - 1];
+          const curAnchor = selectionAnchorMeasureRef.current ?? curFocus;
+          const focusIdx = nums.indexOf(curFocus);
+          if (focusIdx >= 0) {
+            const nextIdx = Math.max(
+              0,
+              Math.min(nums.length - 1, focusIdx + (e.key === "ArrowRight" ? 1 : -1)),
+            );
+            const nextFocus = nums[nextIdx];
+            const range = computeContiguousMeasureRange(nums, curAnchor, nextFocus);
+            setMeasureSelection(range, curAnchor, nextFocus);
+          }
+        }
+        return;
+      }
       if (e.key === "Escape") {
         if (noteInputMode) {
           e.preventDefault();
           setNoteInputMode(false);
           setRestInputMode(false);
-        } else if (selectedTarget || selectedMeasureNumber !== null || allMeasuresSelected) {
+        } else if (
+          selectedTarget ||
+          selectedMeasuresRef.current.length > 0 ||
+          selectedMeasureNumber !== null
+        ) {
           e.preventDefault();
           clearSelectedHighlight();
           setSelectedTarget(null);
-          setSelectedMeasureNumber(null);
-          setSelectedMeasureRect(null);
-          setAllMeasuresSelected(false);
+          setMeasureSelection([], null, null);
         }
         return;
       }
       if (e.key === "Delete" || e.key === "Backspace") {
         const curTarget = selectedTargetRef.current;
-        const curMeasure = selectedMeasureNumberRef.current;
+        const curMeasures = selectedMeasuresRef.current;
         if (curTarget) {
           e.preventDefault();
           const revalidated = revalidateSelectionForXml(currentXml, curTarget, null);
@@ -3262,11 +3468,17 @@ export const SheetMusicViewer = memo(function SheetMusicViewer({
           } else if (revalidated.measureNumber !== null) {
             commitMeasureDeleteOrClear(revalidated.measureNumber);
           }
-        } else if (curMeasure !== null) {
+        } else if (curMeasures.length > 1) {
           e.preventDefault();
-          const clampedMeasure = clampMeasureNumberToXml(currentXml, curMeasure);
-          if (clampedMeasure !== null) {
-            commitMeasureDeleteOrClear(clampedMeasure);
+          commitBatchMeasureClear(curMeasures);
+        } else if (curMeasures.length === 1 || selectedMeasureNumberRef.current !== null) {
+          e.preventDefault();
+          const singleNum = curMeasures[0] ?? selectedMeasureNumberRef.current;
+          if (singleNum !== null && singleNum !== undefined) {
+            const clampedMeasure = clampMeasureNumberToXml(currentXml, singleNum);
+            if (clampedMeasure !== null) {
+              commitMeasureDeleteOrClear(clampedMeasure);
+            }
           }
         }
         return;
@@ -3313,6 +3525,8 @@ export const SheetMusicViewer = memo(function SheetMusicViewer({
     clefMode,
     keyFifths,
     applyXmlEdit,
+    commitBatchMeasureClear,
+    commitBatchMeasureRemove,
     commitMeasureDeleteOrClear,
     noteInputMode,
     isActiveTab,
@@ -3323,11 +3537,11 @@ export const SheetMusicViewer = memo(function SheetMusicViewer({
     inlineTempoSession,
     openChordEditor,
     openLyricEditor,
-    allMeasuresSelected,
     copiedMeasureXml,
     handleCopySelectedMeasure,
     handlePasteSelectedMeasure,
     handleSelectAllMeasures,
+    setMeasureSelection,
   ]);
 
   const stopPreviewAudio = useCallback(() => {
@@ -3502,53 +3716,160 @@ export const SheetMusicViewer = memo(function SheetMusicViewer({
 
   const handleScorePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     if (!editMode || !onMusicXmlChange || (e.button !== undefined && e.button !== 0) || isPlaying) return;
+    const pointerTarget = e.target as Element | null;
+    if (
+      pointerTarget?.closest(
+        "input, textarea, select, button, [data-testid='inline-score-text-editor'], [data-testid='inline-tempo-editor']",
+      )
+    ) {
+      return;
+    }
     const currentXml = authoritativeXmlRef.current ?? resolvedXmlRef.current ?? musicxml;
     if (!currentXml) return;
 
     const hit = resolveNoteTargetAtEvent(e);
-    if (!hit || hit.isChordGroup) return;
+    if (hit) {
+      if (hit.isChordGroup) return;
 
-    const mapped = hit.target;
-    const info = getXmlNoteInfo(currentXml, mapped);
-    if (!info || info.isRest || !info.step || info.octave === null) return;
+      const mapped = hit.target;
+      const info = getXmlNoteInfo(currentXml, mapped);
+      if (!info || info.isRest || !info.step || info.octave === null) return;
 
-    const key = `${mapped.partIndex}:${mapped.staffNumber ?? 1}`;
-    const lineSpacingPx = staffLineSpacingMapRef.current.get(key) ?? Math.max(6, 10 * zoom);
-    const originLabel = formatPitchLabel(info.step, info.alter, info.octave);
-    const initialPitch = computeDiatonicDragPitch(
-      { step: info.step, octave: info.octave, alter: info.alter },
-      0,
-      info.keyFifths,
-    );
+      const key = `${mapped.partIndex}:${mapped.staffNumber ?? 1}`;
+      const lineSpacingPx = staffLineSpacingMapRef.current.get(key) ?? Math.max(6, 10 * zoom);
+      const originLabel = formatPitchLabel(info.step, info.alter, info.octave);
+      const initialPitch = computeDiatonicDragPitch(
+        { step: info.step, octave: info.octave, alter: info.alter },
+        0,
+        info.keyFifths,
+      );
 
-    dragSessionRef.current = {
-      pointerId: e.pointerId,
-      noteEl: hit.el as HTMLElement,
-      target: mapped,
-      originInfo: info,
-      originLabel,
-      startClientY: e.clientY,
-      lineSpacingPx,
-      moved: false,
-      stepDelta: 0,
-      previewPitch: initialPitch,
-    };
+      dragSessionRef.current = {
+        pointerId: e.pointerId,
+        noteEl: hit.el as HTMLElement,
+        target: mapped,
+        originInfo: info,
+        originLabel,
+        startClientY: e.clientY,
+        lineSpacingPx,
+        moved: false,
+        stepDelta: 0,
+        previewPitch: initialPitch,
+      };
 
-    applySelectedHighlight(hit.el);
-    setSelectedTarget(mapped);
-    lastEnteredTargetRef.current = null;
-    if (mapped.pitchMidi !== null) lastEnteredMidiRef.current = mapped.pitchMidi;
-    setSelectedMeasureNumber(null);
-    setSelectedMeasureRect(null);
+      applySelectedHighlight(hit.el);
+      setSelectedTarget(mapped);
+      lastEnteredTargetRef.current = null;
+      if (mapped.pitchMidi !== null) lastEnteredMidiRef.current = mapped.pitchMidi;
+      setMeasureSelection([], null, null);
 
-    try {
-      scrollContainerRef.current?.setPointerCapture?.(e.pointerId);
-    } catch {
-      // Ignore pointer capture restriction in tests/jsdom
+      try {
+        scrollContainerRef.current?.setPointerCapture?.(e.pointerId);
+      } catch {
+        // Ignore pointer capture restriction in tests/jsdom
+      }
+      return;
+    }
+
+    // Empty staff/measure space -> prepare marquee sweep session
+    if (
+      Number.isFinite(e.clientX) &&
+      Number.isFinite(e.clientY) &&
+      containerRef.current &&
+      measureRectsRef.current.length > 0 &&
+      !resolveTempoMarkingAtEvent(e)
+    ) {
+      const containerRect = containerRef.current.getBoundingClientRect();
+      const startX = e.clientX - containerRect.left;
+      const startY = e.clientY - containerRect.top;
+      const startHit = measureRectsRef.current.find(
+        (r) =>
+          startX >= r.left - 4 &&
+          startX <= r.left + r.width + 4 &&
+          startY >= r.top - 8 &&
+          startY <= r.top + r.height + 8,
+      );
+      measureDragSessionRef.current = {
+        pointerId: e.pointerId,
+        startX,
+        startY,
+        startMeasureNumber: startHit?.measureNumber ?? null,
+        additive: Boolean(e.ctrlKey || e.metaKey),
+        baseMeasures: [...selectedMeasuresRef.current],
+        moved: false,
+      };
+      try {
+        scrollContainerRef.current?.setPointerCapture?.(e.pointerId);
+      } catch {
+        // Ignore pointer capture restriction in tests/jsdom
+      }
     }
   };
 
   const handleScorePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    const marqueeSession = measureDragSessionRef.current;
+    if (marqueeSession && marqueeSession.pointerId === e.pointerId && containerRef.current) {
+      if (!Number.isFinite(e.clientX) || !Number.isFinite(e.clientY)) return;
+      const containerRect = containerRef.current.getBoundingClientRect();
+      const curX = e.clientX - containerRect.left;
+      const curY = e.clientY - containerRect.top;
+      const dx = curX - marqueeSession.startX;
+      const dy = curY - marqueeSession.startY;
+      if (!Number.isFinite(dx) || !Number.isFinite(dy)) return;
+      if (!marqueeSession.moved && Math.hypot(dx, dy) < 6) return;
+      marqueeSession.moved = true;
+      e.preventDefault();
+
+      const box = {
+        left: Math.min(marqueeSession.startX, curX),
+        top: Math.min(marqueeSession.startY, curY),
+        width: Math.max(2, Math.abs(dx)),
+        height: Math.max(2, Math.abs(dy)),
+      };
+      setMarqueeRect(box);
+
+      const currentXml = authoritativeXmlRef.current ?? resolvedXmlRef.current ?? musicxml ?? "";
+      const orderedMeasures = currentXml ? getMusicXmlMeasureNumbers(currentXml) : [];
+      const sweptSet = new Set<number>();
+      for (const r of measureRectsRef.current) {
+        if (rectsIntersect(box, r)) {
+          sweptSet.add(r.measureNumber);
+        }
+      }
+      const endHit = measureRectsRef.current.find(
+        (r) =>
+          curX >= r.left - 4 &&
+          curX <= r.left + r.width + 4 &&
+          curY >= r.top - 8 &&
+          curY <= r.top + r.height + 8,
+      );
+      if (
+        marqueeSession.startMeasureNumber !== null &&
+        endHit &&
+        orderedMeasures.length > 0
+      ) {
+        for (const m of computeContiguousMeasureRange(
+          orderedMeasures,
+          marqueeSession.startMeasureNumber,
+          endHit.measureNumber,
+        )) {
+          sweptSet.add(m);
+        }
+      }
+
+      const combined = marqueeSession.additive
+        ? [...marqueeSession.baseMeasures, ...sweptSet]
+        : Array.from(sweptSet);
+      clearSelectedHighlight();
+      selectedTargetRef.current = null;
+      setSelectedTarget(null);
+      const anchor =
+        marqueeSession.startMeasureNumber ?? (combined.length > 0 ? combined[0] : null);
+      const focus = endHit?.measureNumber ?? (combined.length > 0 ? combined[combined.length - 1] : null);
+      setMeasureSelection(combined, anchor, focus);
+      return;
+    }
+
     const session = dragSessionRef.current;
     if (!session || session.pointerId !== e.pointerId) return;
 
@@ -3600,6 +3921,23 @@ export const SheetMusicViewer = memo(function SheetMusicViewer({
   };
 
   const handleScorePointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
+    const marqueeSession = measureDragSessionRef.current;
+    if (marqueeSession && marqueeSession.pointerId === e.pointerId) {
+      try {
+        scrollContainerRef.current?.releasePointerCapture?.(e.pointerId);
+      } catch {
+        // ignore
+      }
+      const { moved } = marqueeSession;
+      measureDragSessionRef.current = null;
+      setMarqueeRect(null);
+      if (moved) {
+        suppressNextClickRef.current = true;
+        restoreScoreContainerFocus();
+      }
+      return;
+    }
+
     const session = dragSessionRef.current;
     if (!session || session.pointerId !== e.pointerId) return;
 
@@ -3629,6 +3967,18 @@ export const SheetMusicViewer = memo(function SheetMusicViewer({
   };
 
   const handleScorePointerCancel = (e: React.PointerEvent<HTMLDivElement>) => {
+    const marqueeSession = measureDragSessionRef.current;
+    if (marqueeSession && marqueeSession.pointerId === e.pointerId) {
+      try {
+        scrollContainerRef.current?.releasePointerCapture?.(e.pointerId);
+      } catch {
+        // ignore
+      }
+      measureDragSessionRef.current = null;
+      setMarqueeRect(null);
+      return;
+    }
+
     const session = dragSessionRef.current;
     if (!session || session.pointerId !== e.pointerId) return;
     try {
@@ -3856,9 +4206,7 @@ export const SheetMusicViewer = memo(function SheetMusicViewer({
         setSelectedTarget(hit.target);
         lastEnteredTargetRef.current = null;
         if (hit.target.pitchMidi !== null) lastEnteredMidiRef.current = hit.target.pitchMidi;
-        selectedMeasureNumberRef.current = null;
-        setSelectedMeasureNumber(null);
-        setSelectedMeasureRect(null);
+        setMeasureSelection([], null, null);
       }
       if (onSeek) {
         const targetSec = resolveScoreSeekSec({
@@ -3890,11 +4238,49 @@ export const SheetMusicViewer = memo(function SheetMusicViewer({
       if (hitMeasure) {
         if (!isPlaying && editMode && onMusicXmlChange) {
           clearSelectedHighlight();
+          selectedTargetRef.current = null;
           setSelectedTarget(null);
-          setSelectedMeasureNumber(hitMeasure.measureNumber);
-          setSelectedMeasureRect(hitMeasure);
+          const currentXml = authoritativeXmlRef.current ?? resolvedXmlRef.current ?? musicxml ?? "";
+          const orderedMeasures = currentXml ? getMusicXmlMeasureNumbers(currentXml) : [];
+          if (e.shiftKey) {
+            const anchor =
+              selectionAnchorMeasureRef.current ??
+              selectedMeasureNumberRef.current ??
+              selectedMeasuresRef.current[0] ??
+              hitMeasure.measureNumber;
+            const range =
+              orderedMeasures.length > 0
+                ? computeContiguousMeasureRange(orderedMeasures, anchor, hitMeasure.measureNumber)
+                : [hitMeasure.measureNumber];
+            setMeasureSelection(range, anchor, hitMeasure.measureNumber);
+          } else if (e.ctrlKey || e.metaKey) {
+            const toggled =
+              orderedMeasures.length > 0
+                ? toggleMeasureInSelection(
+                    orderedMeasures,
+                    selectedMeasuresRef.current,
+                    hitMeasure.measureNumber,
+                  )
+                : selectedMeasuresRef.current.includes(hitMeasure.measureNumber)
+                  ? selectedMeasuresRef.current.filter((m) => m !== hitMeasure.measureNumber)
+                  : [...selectedMeasuresRef.current, hitMeasure.measureNumber];
+            const stillIncluded = toggled.includes(hitMeasure.measureNumber);
+            const nextAnchor = stillIncluded
+              ? (selectionAnchorMeasureRef.current ?? hitMeasure.measureNumber)
+              : toggled[0] ?? null;
+            const nextFocus = stillIncluded
+              ? hitMeasure.measureNumber
+              : toggled[toggled.length - 1] ?? null;
+            setMeasureSelection(toggled, nextAnchor, nextFocus);
+          } else {
+            setMeasureSelection(
+              [hitMeasure.measureNumber],
+              hitMeasure.measureNumber,
+              hitMeasure.measureNumber,
+            );
+          }
         }
-        if (onSeek) {
+        if (onSeek && !e.shiftKey && !e.ctrlKey && !e.metaKey) {
           const targetSec = resolveScoreSeekSec({
             timeline,
             playbackSequence,
@@ -3912,8 +4298,7 @@ export const SheetMusicViewer = memo(function SheetMusicViewer({
       if (!isPlaying && editMode) {
         clearSelectedHighlight();
         setSelectedTarget(null);
-        setSelectedMeasureNumber(null);
-        setSelectedMeasureRect(null);
+        setMeasureSelection([], null, null);
       }
       return;
     }
@@ -4048,8 +4433,7 @@ export const SheetMusicViewer = memo(function SheetMusicViewer({
       setEditMode((v) => !v);
       clearSelectedHighlight();
       setSelectedTarget(null);
-      setSelectedMeasureNumber(null);
-      setSelectedMeasureRect(null);
+      setMeasureSelection([], null, null);
     },
     onUndo: onUndo
       ? () => {
@@ -4068,8 +4452,17 @@ export const SheetMusicViewer = memo(function SheetMusicViewer({
     onCopyMeasure: onMusicXmlChange ? handleCopySelectedMeasure : undefined,
     onPasteMeasure: onMusicXmlChange ? handlePasteSelectedMeasure : undefined,
     canPasteMeasure: Boolean(copiedMeasureXml),
-    hasSelectedMeasure: selectedTarget !== null || selectedMeasureNumber !== null,
-    hasSelection: selectedTarget !== null || allMeasuresSelected,
+    hasSelectedMeasure:
+      selectedTarget !== null || selectedMeasures.length > 0 || selectedMeasureNumber !== null,
+    hasSelection: selectedTarget !== null || selectedMeasures.length > 0,
+    selectedMeasureCount:
+      selectedMeasures.length > 0
+        ? selectedMeasures.length
+        : selectedTarget !== null || selectedMeasureNumber !== null
+          ? 1
+          : 0,
+    onClearSelectedMeasures: onMusicXmlChange ? handleClearSelectedMeasures : undefined,
+    onRemoveSelectedMeasures: onMusicXmlChange ? handleRemoveSelectedMeasures : undefined,
     onDeleteSelection: onMusicXmlChange ? handleDeleteCurrentSelection : undefined,
     onSelectAllMeasures: activeXml ? handleSelectAllMeasures : undefined,
     onNewPlayground: workspaceConfig?.onNewPlayground,
@@ -4343,16 +4736,26 @@ export const SheetMusicViewer = memo(function SheetMusicViewer({
   };
 
   const handleDeleteMeasure = () => {
-    const targetMeasure = selectedTarget?.measureNumber ?? selectedMeasureNumber;
-    if (targetMeasure === null || targetMeasure === undefined) return;
+    const targetList =
+      selectedMeasures.length > 0
+        ? selectedMeasures
+        : selectedTarget?.measureNumber !== undefined
+          ? [selectedTarget.measureNumber]
+          : selectedMeasureNumber !== null
+            ? [selectedMeasureNumber]
+            : [];
+    if (targetList.length === 0) return;
     const isSingleMeasure = effectiveMeasureCount <= 1;
-    const promptText = isSingleMeasure
-      ? `Clear all notes in measure ${targetMeasure} into full-measure rests?`
-      : `Delete measure ${targetMeasure} across all parts?`;
+    const promptText =
+      isSingleMeasure || targetList.length >= effectiveMeasureCount
+        ? "Clear score into one empty Measure 1 with full-measure rests?"
+        : targetList.length > 1
+          ? `Remove ${targetList.length} selected measures (${formatMeasureRanges(targetList)}) across all parts?`
+          : `Delete measure ${targetList[0]} across all parts?`;
     if (typeof window.confirm === "function" && !window.confirm(promptText)) {
       return;
     }
-    if (commitMeasureDeleteOrClear(targetMeasure)) {
+    if (commitBatchMeasureRemove(targetList)) {
       restoreScoreContainerFocus();
     }
   };
@@ -4395,6 +4798,7 @@ export const SheetMusicViewer = memo(function SheetMusicViewer({
             keyFifths={keyFifths}
             selectedTarget={selectedTarget}
             selectedMeasureNumber={selectedMeasureNumber}
+            selectedMeasures={selectedMeasures}
             noteInfo={noteInfo}
             statusMessage={paletteStatusMsg}
             hideInlineMetaControls={externalToolbarControls}
@@ -4471,6 +4875,7 @@ export const SheetMusicViewer = memo(function SheetMusicViewer({
             activeVoice={activeVoice}
             selectedTarget={selectedTarget}
             selectedMeasureNumber={selectedMeasureNumber}
+            selectedMeasures={selectedMeasures}
             noteInfo={noteInfo}
             chordSiblings={chordSiblings}
             onSelectTarget={(nextTarget) => {
@@ -4497,6 +4902,7 @@ export const SheetMusicViewer = memo(function SheetMusicViewer({
             onTranspose={handleTransposeNote}
             onAddMeasure={handleAddMeasure}
             onDeleteMeasure={handleDeleteMeasure}
+            onClearSelectedMeasures={onMusicXmlChange ? handleClearSelectedMeasures : undefined}
             onCopyMeasure={onMusicXmlChange ? handleCopySelectedMeasure : undefined}
             onPasteMeasure={onMusicXmlChange ? handlePasteSelectedMeasure : undefined}
             canPasteMeasure={Boolean(copiedMeasureXml)}
@@ -4583,20 +4989,39 @@ export const SheetMusicViewer = memo(function SheetMusicViewer({
           )}
           <div className="relative min-w-[560px]">
             <div ref={containerRef} />
-            {selectedMeasureNumber !== null && selectedMeasureRect && (
+            {selectedMeasureRects.map((rect) => (
               <div
+                key={`sel-measure-${rect.measureNumber}`}
                 data-testid="selected-measure-highlight"
-                aria-label={`Selected Measure ${selectedMeasureNumber}`}
+                data-measure-number={String(rect.measureNumber)}
+                aria-label={`Selected Measure ${rect.measureNumber}`}
                 style={{
                   position: "absolute",
-                  left: `${selectedMeasureRect.left}px`,
-                  top: `${selectedMeasureRect.top}px`,
-                  width: `${selectedMeasureRect.width}px`,
-                  height: `${selectedMeasureRect.height}px`,
-                  backgroundColor: "rgba(124, 58, 237, 0.10)",
+                  left: `${rect.left}px`,
+                  top: `${rect.top}px`,
+                  width: `${rect.width}px`,
+                  height: `${rect.height}px`,
+                  backgroundColor: "rgba(124, 58, 237, 0.12)",
                   border: "2px solid rgba(124, 58, 237, 0.72)",
                   borderRadius: "6px",
                   zIndex: 15,
+                  pointerEvents: "none",
+                }}
+              />
+            ))}
+            {marqueeRect && (
+              <div
+                data-testid="measure-marquee-box"
+                style={{
+                  position: "absolute",
+                  left: `${marqueeRect.left}px`,
+                  top: `${marqueeRect.top}px`,
+                  width: `${marqueeRect.width}px`,
+                  height: `${marqueeRect.height}px`,
+                  backgroundColor: "rgba(124, 58, 237, 0.08)",
+                  border: "1.5px dashed rgba(124, 58, 237, 0.85)",
+                  borderRadius: "4px",
+                  zIndex: 16,
                   pointerEvents: "none",
                 }}
               />

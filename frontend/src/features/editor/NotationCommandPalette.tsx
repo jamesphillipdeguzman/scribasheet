@@ -11,6 +11,7 @@ import {
   Undo2,
 } from "lucide-react";
 import { clampTempoBpm, MAX_TEMPO_BPM, MIN_TEMPO_BPM } from "@/features/editor/autoDurationUtils";
+import { formatMeasureRanges } from "@/features/editor/measureSelectionUtils";
 import {
   type EditableNoteType,
   type XmlAccidentalType,
@@ -80,6 +81,7 @@ export interface NotationCommandPaletteProps {
   keyFifths?: number;
   selectedTarget: XmlNoteTarget | null;
   selectedMeasureNumber?: number | null;
+  selectedMeasures?: number[];
   noteInfo: XmlNoteInfo | null;
   statusMessage?: string | null;
   hideInlineMetaControls?: boolean;
@@ -105,11 +107,19 @@ export interface NotationCommandPaletteProps {
 export function formatNotationSelectionReadout(params: {
   selectedTarget: XmlNoteTarget | null;
   selectedMeasureNumber?: number | null;
+  selectedMeasures?: number[];
   currentDuration: EditableNoteType;
   currentDotted: boolean;
   keyFifths?: number;
 }): string {
-  const { selectedTarget, selectedMeasureNumber = null, currentDuration, currentDotted, keyFifths = 0 } = params;
+  const {
+    selectedTarget,
+    selectedMeasureNumber = null,
+    selectedMeasures = [],
+    currentDuration,
+    currentDotted,
+    keyFifths = 0,
+  } = params;
   const durLabel =
     currentDuration === "16th" || currentDuration === "32nd" || currentDuration === "64th"
       ? currentDuration
@@ -117,8 +127,13 @@ export function formatNotationSelectionReadout(params: {
   if (selectedTarget) {
     return `Selected: ${selectedTarget.pitchMidi !== null ? midiToNoteName(selectedTarget.pitchMidi, keyFifths) : "Rest"} (${durLabel}${currentDotted ? "." : ""}) • ${selectedTarget.measureNumber === 0 ? "Pickup (m.0)" : `m.${selectedTarget.measureNumber}`}`;
   }
-  if (selectedMeasureNumber !== null && selectedMeasureNumber !== undefined) {
-    return `Selected: ${selectedMeasureNumber === 0 ? "Measure 0 (Pickup)" : `Measure ${selectedMeasureNumber}`} (Press Delete/Backspace to remove)`;
+  if (selectedMeasures.length > 1) {
+    return `Selected: Measures ${formatMeasureRanges(selectedMeasures)} (${selectedMeasures.length} bars) • Del: Clear | Ctrl+Del / -Bar: Remove`;
+  }
+  const singleMeasure =
+    selectedMeasures.length === 1 ? selectedMeasures[0] : selectedMeasureNumber;
+  if (singleMeasure !== null && singleMeasure !== undefined) {
+    return `Selected: ${singleMeasure === 0 ? "Measure 0 (Pickup)" : `Measure ${singleMeasure}`} (Press Delete/Backspace to remove)`;
   }
   return "Click a notehead to edit";
 }
@@ -184,6 +199,7 @@ export function NotationCommandPalette({
   keyFifths = 0,
   selectedTarget,
   selectedMeasureNumber = null,
+  selectedMeasures = [],
   noteInfo,
   statusMessage,
   hideInlineMetaControls = false,
@@ -233,6 +249,7 @@ export function NotationCommandPalette({
   const selectionText = formatNotationSelectionReadout({
     selectedTarget,
     selectedMeasureNumber,
+    selectedMeasures,
     currentDuration,
     currentDotted,
     keyFifths,

@@ -64,6 +64,9 @@ export interface NotationMenuBarProps {
   canPasteMeasure?: boolean;
   hasSelectedMeasure?: boolean;
   hasSelection?: boolean;
+  selectedMeasureCount?: number;
+  onClearSelectedMeasures?: () => void;
+  onRemoveSelectedMeasures?: () => void;
   onDeleteSelection?: () => void;
   onSelectAllMeasures?: () => void;
 
@@ -164,6 +167,9 @@ export function NotationMenuBar({
   canPasteMeasure = false,
   hasSelectedMeasure = false,
   hasSelection = false,
+  selectedMeasureCount = 0,
+  onClearSelectedMeasures,
+  onRemoveSelectedMeasures,
   onDeleteSelection,
   onSelectAllMeasures,
   onNewPlayground,
@@ -289,6 +295,26 @@ export function NotationMenuBar({
         shortcut: "Ctrl+V",
         disabled: !canPasteMeasure || !hasSelectedMeasure,
         onSelect: onPasteMeasure,
+      },
+      onClearSelectedMeasures && {
+        id: "edit-clear-measures",
+        label:
+          selectedMeasureCount > 1
+            ? `Clear Selected Measures (${selectedMeasureCount})`
+            : "Clear Selected Measures",
+        shortcut: "Del",
+        disabled: !hasSelectedMeasure,
+        onSelect: onClearSelectedMeasures,
+      },
+      onRemoveSelectedMeasures && {
+        id: "edit-remove-measures",
+        label:
+          selectedMeasureCount > 1
+            ? `Remove Selected Measures (${selectedMeasureCount})`
+            : "Remove Selected Measures",
+        shortcut: "Ctrl+Del",
+        disabled: !hasSelectedMeasure,
+        onSelect: onRemoveSelectedMeasures,
       },
       onDeleteSelection && {
         id: "edit-delete",
@@ -525,6 +551,7 @@ export function NotationMenuBar({
     onAddMeasure,
     onAddTempoMarking,
     onApplyKeyChange,
+    onClearSelectedMeasures,
     onCopyMeasure,
     onDeleteSelection,
     onEngineChange,
@@ -535,6 +562,7 @@ export function NotationMenuBar({
     onPrintPdf,
     onQuickExport,
     onRedo,
+    onRemoveSelectedMeasures,
     onResetZoom,
     onSelectAllMeasures,
     onToggleChordSymbols,
@@ -550,6 +578,7 @@ export function NotationMenuBar({
     onUndo,
     onZoomIn,
     onZoomOut,
+    selectedMeasureCount,
     showChordSymbols,
     showReferenceSheet,
     sidebarOpen,
