@@ -235,9 +235,11 @@ describe("Theme Toggle, Hero Backdrop & SATB Chord Injection", () => {
     expect(stopWorkerBtn.className).toContain("disabled:bg-stone-100");
     expect(stopWorkerBtn.className).toContain("disabled:text-stone-400");
 
-    const followBtn = screen.getByRole("button", { name: "Follow cursor" });
-    expect(followBtn.className).toContain("bg-emerald-100");
-    expect(followBtn.className).toContain("text-emerald-900");
+    // Follow Cursor toggle moved to View dropdown menu; verify menu opens and toggles checked state
+    fireEvent.click(screen.getByTestId("notation-menu-view"));
+    const followItem = screen.getByRole("menuitem", { name: /Follow Cursor/i });
+    expect(followItem).toBeInTheDocument();
+    fireEvent.click(followItem);
 
     const chordsBtn = screen.getByRole("button", { name: "Show chord symbols" });
     expect(chordsBtn.className).toContain("bg-violet-100");

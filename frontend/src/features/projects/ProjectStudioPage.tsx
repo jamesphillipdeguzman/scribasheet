@@ -32,7 +32,7 @@ import { Button } from "@/components/ui/Button";
 import { printScorePdf } from "@/lib/pdfPrint";
 import { ArchiveImportModal } from "@/features/projects/ArchiveImportModal";
 import { ChordAndTabPanel } from "@/features/editor/ChordAndTabPanel";
-import { ExportCenter } from "@/features/editor/ExportCenter";
+import { ExportCenter, type ExportFormatId } from "@/features/editor/ExportCenter";
 import { LyricsPanel } from "@/features/editor/LyricsPanel";
 import { PianoRollEditor } from "@/features/editor/PianoRollEditor";
 import { InstrumentTunerControl } from "@/features/editor/InstrumentTunerControl";
@@ -1467,6 +1467,39 @@ export function ProjectStudioPage() {
     }
   };
 
+  const handleNewPlayground = async () => {
+    try {
+      const created = await api.createPlaygroundProject({
+        title: "Untitled Playground",
+        key_signature: "C Major",
+      });
+      void queryClient.invalidateQueries({ queryKey: ["projects"] });
+      navigate(`/projects/${created.id}`);
+    } catch {
+      setActiveTab("notation");
+    }
+  };
+
+  const handleQuickExport = async (format: ExportFormatId) => {
+    if (!project) return;
+    try {
+      const record = await api.createExport(project.id, format, {
+        include_chords: showChordSymbols,
+      });
+      if (record.download_url) {
+        const ext = format === "musicxml" ? "musicxml" : format;
+        await api.downloadExportBlob(
+          record.download_url,
+          `${(effectiveProjectTitle || "score").replace(/[^a-z0-9_-]+/gi, "_")}.${ext}`,
+        );
+      } else {
+        setActiveTab("exports");
+      }
+    } catch {
+      setActiveTab("exports");
+    }
+  };
+
   const effectiveProjectTitle = optimisticTitle ?? project.title;
   const effectiveScoreTitle = resolveDisplayScoreTitle(effectiveProjectTitle);
 
@@ -1961,8 +1994,12 @@ export function ProjectStudioPage() {
 
           {/* Main Editor Canvas */}
           <section className={`${sidebarOpen ? "lg:col-span-8 xl:col-span-9" : ""} space-y-4 min-w-0`}>
-            {/* Playback Bar */}
-            <WaveformPlayer
+            {/* Playback Bar (hidden visually in Playground Sheet Music tab so score canvas reclaims vertical space) */}
+            <div
+              data-testid="studio-waveform-container"
+              className={isMidiPlayground && activeTab === "notation" ? "hidden" : undefined}
+            >
+              <WaveformPlayer
               mediaAssetId={isScoreProject ? null : waveformMediaAssetId}
               isScoreOnly={isScoreProject}
               notes={scoreData?.notes || []}
@@ -2004,7 +2041,8 @@ export function ProjectStudioPage() {
                   setTrimEndSec((prevEnd) => (prevEnd <= 0 || prevEnd > durationSec + 0.05 ? durationSec : prevEnd));
                 }
               }}
-            />
+              />
+            </div>
 
             {!isScoreProject && activeAudioAsset && (
               <AudioTrimPanel
@@ -2053,7 +2091,7 @@ export function ProjectStudioPage() {
               />
             )}
 
-            {isMidiPlayground && scoreData && musicxml && (
+            {isMidiPlayground && scoreData && musicxml && activeTab !== "notation" && (
               <div
                 data-testid="playground-config-bar"
                 className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-violet-400/35 bg-violet-50/70 px-3 py-2 text-xs dark:border-violet-500/30 dark:bg-[#141425]"
@@ -2548,6 +2586,25 @@ export function ProjectStudioPage() {
                       externalToolbarControls={true}
                       onSelectionStatusChange={setNotationSelectionStatus}
                       referenceSheetSplit={referenceSheetSplit}
+                      workspaceConfig={{
+                        onNewPlayground: isMidiPlayground ? () => void handleNewPlayground() : undefined,
+                        onOpenExportCenter: () => setActiveTab("exports"),
+                        onQuickExport: (format) => void handleQuickExport(format),
+                        onTimeSignatureChange: isMidiPlayground
+                          ? (nextTs) => handlePlaygroundConfigChange({ timeSignature: nextTs })
+                          : undefined,
+                        onPickupChange: isMidiPlayground ? handlePickupChange : undefined,
+                        hasPickup: scoreStructure.hasPickup,
+                        pickupBeats: scoreStructure.pickupBeatsInUnit,
+                        onClefModeChange: isMidiPlayground
+                          ? (nextClef) => handlePlaygroundConfigChange({ clefMode: nextClef })
+                          : undefined,
+                        canToggleMixer: canShowMixer && !isGenuineSatb,
+                        mixerOpen,
+                        onToggleMixer: () => setShowPartMixerOverride(!mixerOpen),
+                        showReferenceSheet,
+                        onToggleReferenceSheet: toggleReferenceSheet,
+                      }}
                     />
                   </>
                 ))}

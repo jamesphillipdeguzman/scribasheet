@@ -3615,6 +3615,129 @@ export function deleteMeasureFromAllParts(xmlStr: string, measureNumber: number)
   return mutated ? serializeXmlDoc(doc) : null;
 }
 
+export function clearMeasureInAllParts(xmlStr: string, measureNumber: number): string | null {
+  const doc = parseXmlDoc(xmlStr);
+  if (!doc) return null;
+
+  const parts = Array.from(doc.getElementsByTagName("part"));
+  if (parts.length === 0) return null;
+
+  let mutated = false;
+  for (const partEl of parts) {
+    const measures = Array.from(partEl.getElementsByTagName("measure"));
+    const idx = measures.findIndex((m, i) => getMeasureNumber(m, i) === measureNumber);
+    if (idx < 0) continue;
+    clearMeasureToFullMeasureRests(doc, partEl, measures[idx], idx);
+    mutated = true;
+  }
+
+  return mutated ? serializeXmlDoc(doc) : null;
+}
+
+function isMusicalClipboardNode(el: Element): boolean {
+  const tag = el.tagName.toLowerCase();
+  if (tag === "attributes" || tag === "print" || tag === "barline") return false;
+  if (isTempoDirectionElement(el)) return false;
+  return tag === "note" || tag === "backup" || tag === "forward" || tag === "harmony" || tag === "direction";
+}
+
+export function extractMeasureMusicalClipboard(xmlStr: string, measureNumber: number): string | null {
+  const doc = parseXmlDoc(xmlStr);
+  if (!doc) return null;
+
+  const parts = Array.from(doc.getElementsByTagName("part"));
+  if (parts.length === 0) return null;
+
+  const clipDoc = doc.implementation.createDocument(null, "scribasheet-clipboard", null);
+  const root = clipDoc.documentElement;
+  let capturedCount = 0;
+
+  parts.forEach((partEl, partIdx) => {
+    const measures = Array.from(partEl.getElementsByTagName("measure"));
+    const idx = measures.findIndex((m, i) => getMeasureNumber(m, i) === measureNumber);
+    if (idx < 0) return;
+
+    const { divisions } = getEffectiveMeasureStructureMeta(partEl, idx);
+    const clipPart = clipDoc.createElement("part");
+    clipPart.setAttribute("id", partEl.getAttribute("id") || `P${partIdx + 1}`);
+    clipPart.setAttribute("divisions", String(divisions));
+
+    for (const child of Array.from(measures[idx].children)) {
+      if (!isMusicalClipboardNode(child)) continue;
+      clipPart.appendChild(clipDoc.importNode(child, true));
+      capturedCount += 1;
+    }
+
+    root.appendChild(clipPart);
+  });
+
+  if (capturedCount === 0) return null;
+  return serializeXmlDoc(clipDoc);
+}
+
+export function pasteMeasureMusicalClipboard(
+  xmlStr: string,
+  targetMeasureNumber: number,
+  clipboardXml: string,
+): string | null {
+  const doc = parseXmlDoc(xmlStr);
+  const clipDoc = parseXmlDoc(clipboardXml);
+  if (!doc || !clipDoc) return null;
+
+  const parts = Array.from(doc.getElementsByTagName("part"));
+  const clipParts = Array.from(clipDoc.getElementsByTagName("part"));
+  if (parts.length === 0 || clipParts.length === 0) return null;
+
+  let mutated = false;
+
+  parts.forEach((partEl, partIdx) => {
+    const partId = partEl.getAttribute("id") || "";
+    const clipPart =
+      clipParts.find((cp) => (cp.getAttribute("id") || "") === partId) ?? clipParts[partIdx] ?? clipParts[0];
+    if (!clipPart) return;
+
+    const measures = Array.from(partEl.getElementsByTagName("measure"));
+    const idx = measures.findIndex((m, i) => getMeasureNumber(m, i) === targetMeasureNumber);
+    if (idx < 0) return;
+
+    const targetMeasure = measures[idx];
+    const sourceDiv = Math.max(1, Number.parseInt(clipPart.getAttribute("divisions") || "1", 10) || 1);
+    const { divisions: targetDiv } = getEffectiveMeasureStructureMeta(partEl, idx);
+    const divScale = targetDiv / sourceDiv;
+
+    for (const child of Array.from(targetMeasure.children)) {
+      const tag = child.tagName.toLowerCase();
+      if (tag === "attributes" || tag === "print" || tag === "barline") continue;
+      if (isTempoDirectionElement(child)) continue;
+      targetMeasure.removeChild(child);
+    }
+
+    const rightBarline =
+      Array.from(targetMeasure.children).find(
+        (c) => c.tagName.toLowerCase() === "barline" && (c.getAttribute("location") || "right") === "right",
+      ) ?? null;
+
+    for (const clipChild of Array.from(clipPart.children)) {
+      const imported = doc.importNode(clipChild, true) as Element;
+      if (Math.abs(divScale - 1) > 1e-6) {
+        for (const durEl of Array.from(imported.getElementsByTagName("duration"))) {
+          const raw = Number.parseInt(durEl.textContent?.trim() || "", 10);
+          if (Number.isFinite(raw) && raw > 0) {
+            durEl.textContent = String(Math.max(1, Math.round(raw * divScale)));
+          }
+        }
+      }
+      targetMeasure.insertBefore(imported, rightBarline);
+    }
+
+    recomputePartAccidentals(doc, partEl);
+    applyAutomaticBeamingToDoc(doc, partEl);
+    mutated = true;
+  });
+
+  return mutated ? serializeXmlDoc(doc) : null;
+}
+
 export function getMusicXmlMeasureNumbers(xmlStr: string): number[] {
   const doc = parseXmlDoc(xmlStr);
   if (!doc) return [];

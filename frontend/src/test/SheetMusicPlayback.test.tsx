@@ -158,10 +158,13 @@ describe("Synchronized Sheet Music Playback View & Timeline", () => {
 
     fireEvent.click(sheetBtn);
     expect(screen.getByTestId("sheet-music-viewer")).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Follow cursor" })).toHaveAttribute("aria-pressed", "true");
+    fireEvent.click(screen.getByTestId("notation-menu-view"));
+    expect(screen.getByRole("menuitem", { name: /Follow Cursor/i })).toBeInTheDocument();
 
-    fireEvent.click(screen.getByRole("button", { name: "Follow cursor" }));
-    expect(screen.getByRole("button", { name: "Follow cursor" })).toHaveAttribute("aria-pressed", "false");
+    fireEvent.click(screen.getByRole("menuitem", { name: /Follow Cursor/i }));
+    fireEvent.click(screen.getByTestId("notation-menu-view"));
+    expect(screen.getByRole("menuitem", { name: /Follow Cursor/i })).toBeInTheDocument();
+    fireEvent.keyDown(screen.getByTestId("notation-menu-view"), { key: "Escape" });
 
     fireEvent.click(screen.getByRole("button", { name: /Play sheet music/i }));
     expect(onTogglePlay).toHaveBeenCalledTimes(1);

@@ -1,31 +1,29 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { OpenSheetMusicDisplay } from "opensheetmusicdisplay";
-import {
-  Loader2,
-  Maximize2,
-  Minimize2,
-  Pause,
-  Pencil,
-  Play,
-  Printer,
-  Square,
-  ZoomIn,
-  ZoomOut,
-} from "lucide-react";
-import { Button } from "@/components/ui/Button";
+import { Loader2 } from "lucide-react";
 import { AlphaTabSheetViewer } from "@/features/editor/AlphaTabSheetViewer";
+import { type ExportFormatId } from "@/features/editor/ExportCenter";
 import { resolveTrackVoiceRole } from "@/features/editor/cascadeUtils";
 import { InlineScoreTextEditor } from "@/features/editor/InlineScoreTextEditor";
 import { type MetronomeSettings } from "@/features/editor/metronome";
 import { midiSynth } from "@/features/editor/midiSynth";
 import { ReferenceSplitLayout, type ReferenceSheetSplitConfig } from "@/features/editor/ReferenceSplitLayout";
-import { KeySignatureControl, type KeyChangeAction } from "@/features/editor/KeySignatureControl";
+import { type KeyChangeAction } from "@/features/editor/KeySignatureControl";
 import { type MeasureMeterChangePayload, type PendingOverflowWarning } from "@/features/editor/MeasureMeterControl";
 import {
   formatNotationSelectionReadout,
   NotationCommandPalette,
 } from "@/features/editor/NotationCommandPalette";
-import { NotationMidiBar } from "@/features/editor/NotationMidiBar";
+import {
+  NotationInspectorSidebar,
+} from "@/features/editor/NotationInspectorSidebar";
+import {
+  NotationMenuBar,
+  type NotationInspectorTab,
+  type PaletteAccordionSection,
+} from "@/features/editor/NotationMenuBar";
+import { NotationMicStatusStrip } from "@/features/editor/NotationMidiBar";
+import { useNotationMidiController } from "@/features/editor/useNotationMidiController";
 import {
   advanceChordBeatPosition,
   getXmlHarmonyAtPosition,
@@ -51,6 +49,7 @@ import {
   addChordToneToXmlNote,
   addMeasureToAllParts,
   clampMeasureNumberToXml,
+  clearMeasureInAllParts,
   computeDiatonicDragPitch,
   convertXmlNoteToRest,
   cycleChordSelectionTarget,
@@ -58,13 +57,16 @@ import {
   deleteXmlNote,
   type DiatonicPitchResult,
   type EditableNoteType,
+  extractMeasureMusicalClipboard,
   extractTempoMarkingsFromXml,
   flipXmlNoteStem,
   formatPitchLabel,
+  getChordSiblingTargets,
   getMusicXmlMeasureNumbers,
   getXmlNoteInfo,
   insertLetterNoteIntoXml,
   type NoteLetter,
+  pasteMeasureMusicalClipboard,
   type PlaygroundClefMode,
   resolveLetterNotePitch,
   revalidateSelectionForXml,
@@ -152,6 +154,22 @@ interface RenderedMusicalEvent {
   cachedLeft: number | null;
 }
 
+export interface NotationWorkspaceConfig {
+  onNewPlayground?: () => void;
+  onOpenExportCenter?: () => void;
+  onQuickExport?: (format: ExportFormatId) => void;
+  onTimeSignatureChange?: (nextTimeSig: string) => void;
+  onPickupChange?: (pickupBeats: number | null) => void;
+  hasPickup?: boolean;
+  pickupBeats?: number;
+  onClefModeChange?: (nextClef: PlaygroundClefMode) => void;
+  canToggleMixer?: boolean;
+  mixerOpen?: boolean;
+  onToggleMixer?: () => void;
+  showReferenceSheet?: boolean;
+  onToggleReferenceSheet?: () => void;
+}
+
 interface SheetMusicViewerProps {
   musicxml: string | null;
   scoreTitle?: string | null;
@@ -198,6 +216,7 @@ interface SheetMusicViewerProps {
   externalToolbarControls?: boolean;
   onSelectionStatusChange?: (status: { text: string; activeTupletActual: number | null }) => void;
   referenceSheetSplit?: ReferenceSheetSplitConfig;
+  workspaceConfig?: NotationWorkspaceConfig;
 }
 
 function buildStaffIndexMapping(xmlStr: string | null | undefined): Array<{ partIndex: number; staffNumber: number }> {
@@ -287,6 +306,7 @@ export const SheetMusicViewer = memo(function SheetMusicViewer({
   externalToolbarControls = false,
   onSelectionStatusChange,
   referenceSheetSplit,
+  workspaceConfig,
 }: SheetMusicViewerProps) {
   const [engine, setEngine] = useState<"alphatab" | "osmd">(() =>
     defaultEditMode || isMidiPlayground ? "osmd" : getInitialNotationEngine(defaultEngine),
@@ -426,6 +446,57 @@ export const SheetMusicViewer = memo(function SheetMusicViewer({
   const [selectedMeasureRect, setSelectedMeasureRect] = useState<MeasureBoundingRect | null>(null);
   const [popoverResetTick, setPopoverResetTick] = useState(0);
   const [pendingOverflow, setPendingOverflow] = useState<PendingOverflowWarning | null>(null);
+  const [sidebarOpen, setSidebarOpen] = useState<boolean>(
+    Boolean(isMidiPlayground || defaultEditMode),
+  );
+  const [sidebarTab, setSidebarTab] = useState<NotationInspectorTab>(
+    isMidiPlayground ? "setup" : "properties",
+  );
+  const [sidebarWidth, setSidebarWidth] = useState<number>(248);
+  const [expandedAccordions, setExpandedAccordions] = useState<Set<PaletteAccordionSection>>(
+    () => new Set<PaletteAccordionSection>(["time", "repeats"]),
+  );
+  const [copiedMeasureXml, setCopiedMeasureXml] = useState<string | null>(null);
+  const [allMeasuresSelected, setAllMeasuresSelected] = useState<boolean>(false);
+
+  const prevEditModeForSidebarRef = useRef(editMode);
+  useEffect(() => {
+    if (!prevEditModeForSidebarRef.current && editMode) {
+      if (!isMidiPlayground) {
+        setSidebarOpen(true);
+        setSidebarTab("properties");
+      }
+    }
+    prevEditModeForSidebarRef.current = editMode;
+  }, [editMode, isMidiPlayground]);
+
+  const toggleAccordion = useCallback((section: PaletteAccordionSection) => {
+    setExpandedAccordions((prev) => {
+      const next = new Set(prev);
+      if (next.has(section)) {
+        next.delete(section);
+      } else {
+        next.add(section);
+      }
+      return next;
+    });
+  }, []);
+
+  const handleOpenSidebarSection = useCallback(
+    (tab: NotationInspectorTab, accordion?: PaletteAccordionSection) => {
+      setSidebarOpen(true);
+      setSidebarTab(tab);
+      if (accordion) {
+        setExpandedAccordions((prev) => {
+          if (prev.has(accordion)) return prev;
+          const next = new Set(prev);
+          next.add(accordion);
+          return next;
+        });
+      }
+    },
+    [],
+  );
   const [activeLyricVerse, setActiveLyricVerse] = useState<LyricVerseNumber>(1);
   const [inlineTempoSession, setInlineTempoSession] = useState<{
     measureNumber: number;
@@ -2274,6 +2345,123 @@ export const SheetMusicViewer = memo(function SheetMusicViewer({
     [applyXmlEdit, musicxml, onMusicXmlChange],
   );
 
+  const activeXmlValue = authoritativeXml ?? resolvedXml ?? musicxml ?? "";
+
+  const midiController = useNotationMidiController({
+    isActiveTab,
+    activeXml: activeXmlValue,
+    tempoBpm,
+    timeSignature,
+    clefMode,
+    activeDuration,
+    activeDotted,
+    activeVoice,
+    restInputMode,
+    autoDurationEnabled,
+    onAutoDurationChange: setAutoDurationEnabled,
+    onAutoDetectedDuration: (dur, dotted) => {
+      setActiveDuration(dur);
+      setActiveDotted(dotted);
+    },
+    selectedTarget,
+    metronomeSettings,
+    onMetronomeSettingsChange,
+    onTempoChange,
+    onCommitXml: (nextXml, nextTarget) => applyXmlEdit(nextXml, nextTarget),
+  });
+
+  const handleCopySelectedMeasure = useCallback(() => {
+    const currentXml = authoritativeXmlRef.current ?? resolvedXmlRef.current ?? musicxml;
+    const targetMeasure = selectedTargetRef.current?.measureNumber ?? selectedMeasureNumberRef.current;
+    if (!currentXml || targetMeasure === null || targetMeasure === undefined) return;
+    const clip = extractMeasureMusicalClipboard(currentXml, targetMeasure);
+    if (!clip) {
+      setPaletteStatusMsg(`Nothing to copy in measure ${targetMeasure}.`);
+      return;
+    }
+    setCopiedMeasureXml(clip);
+    setPaletteStatusMsg(`Copied measure ${targetMeasure}.`);
+  }, [musicxml]);
+
+  const handlePasteSelectedMeasure = useCallback(() => {
+    if (!copiedMeasureXml) return;
+    const currentXml = authoritativeXmlRef.current ?? resolvedXmlRef.current ?? musicxml;
+    const targetMeasure = selectedTargetRef.current?.measureNumber ?? selectedMeasureNumberRef.current;
+    if (!currentXml || targetMeasure === null || targetMeasure === undefined) return;
+    const nextXml = pasteMeasureMusicalClipboard(currentXml, targetMeasure, copiedMeasureXml);
+    if (!nextXml) return;
+    applyXmlEdit(nextXml, selectedTargetRef.current, `Pasted into measure ${targetMeasure}.`, {
+      chordsModified: /<harmony\b/i.test(copiedMeasureXml),
+    });
+  }, [applyXmlEdit, copiedMeasureXml, musicxml]);
+
+  const handleSelectAllMeasures = useCallback(() => {
+    const currentXml = authoritativeXmlRef.current ?? resolvedXmlRef.current ?? musicxml;
+    if (!currentXml) return;
+    const nums = getMusicXmlMeasureNumbers(currentXml);
+    if (nums.length === 0) return;
+    setAllMeasuresSelected(true);
+    if (selectedMeasureNumberRef.current === null) {
+      const firstNum = nums[0];
+      selectedMeasureNumberRef.current = firstNum;
+      setSelectedMeasureNumber(firstNum);
+    }
+    setPaletteStatusMsg(`All ${nums.length} measure${nums.length === 1 ? "" : "s"} selected.`);
+  }, [musicxml]);
+
+  const handleDeleteCurrentSelection = useCallback(() => {
+    const currentXml = authoritativeXmlRef.current ?? resolvedXmlRef.current ?? musicxml;
+    if (!currentXml) return;
+    if (allMeasuresSelected) {
+      const nums = getMusicXmlMeasureNumbers(currentXml);
+      let workingXml = currentXml;
+      for (const mNum of nums) {
+        const cleared = clearMeasureInAllParts(workingXml, mNum);
+        if (cleared) workingXml = cleared;
+      }
+      setAllMeasuresSelected(false);
+      clearSelectedHighlight();
+      selectedTargetRef.current = null;
+      applyXmlEdit(workingXml, null, "Cleared all selected measures.");
+      return;
+    }
+    const curTarget = selectedTargetRef.current;
+    const curMeasure = selectedMeasureNumberRef.current;
+    if (curTarget) {
+      const revalidated = revalidateSelectionForXml(currentXml, curTarget, null);
+      const effectiveTarget = revalidated.target;
+      if (effectiveTarget) {
+        const res = deleteXmlNote(currentXml, effectiveTarget);
+        if (res) applyXmlEdit(res.xml, res.nextTarget);
+        return;
+      }
+      if (revalidated.measureNumber !== null) {
+        commitMeasureDeleteOrClear(revalidated.measureNumber);
+      }
+      return;
+    }
+    if (curMeasure !== null && curMeasure !== undefined) {
+      const clampedMeasure = clampMeasureNumberToXml(currentXml, curMeasure);
+      if (clampedMeasure !== null) {
+        commitMeasureDeleteOrClear(clampedMeasure);
+      }
+    }
+  }, [allMeasuresSelected, applyXmlEdit, clearSelectedHighlight, commitMeasureDeleteOrClear, musicxml]);
+
+  const handleAddTempoMarking = useCallback(() => {
+    const measureNum =
+      selectedTargetRef.current?.measureNumber ?? selectedMeasureNumberRef.current ?? 1;
+    setInlineChordSession(null);
+    setInlineLyricSession(null);
+    setInlineTempoSession({
+      measureNumber: measureNum,
+      initialBpm: clampTempoBpm(tempoBpm, 120),
+      draft: String(clampTempoBpm(tempoBpm, 120)),
+      error: null,
+      anchor: { left: 48, top: 24 },
+    });
+  }, [tempoBpm]);
+
   const computeInlineAnchor = useCallback(
     (
       mode: "chord" | "lyric",
@@ -2756,7 +2944,7 @@ export const SheetMusicViewer = memo(function SheetMusicViewer({
         tag === "SELECT" ||
         tag === "TEXTAREA" ||
         targetEl?.isContentEditable ||
-        targetEl?.closest?.('[role="dialog"], [data-inline-score-editor="true"]') ||
+        targetEl?.closest?.('[role="dialog"], [role="menu"], [role="menubar"], [data-inline-score-editor="true"]') ||
         document.querySelector('[role="dialog"][aria-modal="true"]')
       ) {
         return;
@@ -2792,8 +2980,40 @@ export const SheetMusicViewer = memo(function SheetMusicViewer({
       }
 
       const currentXml = authoritativeXmlRef.current ?? resolvedXmlRef.current;
+      if ((e.ctrlKey || e.metaKey) && !e.altKey && (e.key === "=" || e.key === "+")) {
+        e.preventDefault();
+        setZoom((z) => Math.min(1.6, Number((z + 0.1).toFixed(1))));
+        return;
+      }
+      if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key === "-") {
+        e.preventDefault();
+        setZoom((z) => Math.max(0.5, Number((z - 0.1).toFixed(1))));
+        return;
+      }
       if (!editMode || !currentXml) return;
-      // Preserve standard browser & global undo/redo/print/clipboard shortcuts
+      if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && lower === "c") {
+        const winSel = window.getSelection?.()?.toString();
+        if (!winSel && (selectedTargetRef.current || selectedMeasureNumberRef.current !== null)) {
+          e.preventDefault();
+          handleCopySelectedMeasure();
+          return;
+        }
+      }
+      if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && lower === "v") {
+        if (copiedMeasureXml && (selectedTargetRef.current || selectedMeasureNumberRef.current !== null)) {
+          e.preventDefault();
+          handlePasteSelectedMeasure();
+          return;
+        }
+      }
+      if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && lower === "a") {
+        if (scrollContainerRef.current?.contains(targetEl) || targetEl === document.body) {
+          e.preventDefault();
+          handleSelectAllMeasures();
+          return;
+        }
+      }
+      // Preserve standard browser & global undo/redo/print shortcuts
       if ((e.ctrlKey || e.metaKey) && ["p", "r", "s", "c", "v", "x", "z", "y", "a"].includes(lower)) {
         return;
       }
@@ -3019,12 +3239,13 @@ export const SheetMusicViewer = memo(function SheetMusicViewer({
           e.preventDefault();
           setNoteInputMode(false);
           setRestInputMode(false);
-        } else if (selectedTarget || selectedMeasureNumber !== null) {
+        } else if (selectedTarget || selectedMeasureNumber !== null || allMeasuresSelected) {
           e.preventDefault();
           clearSelectedHighlight();
           setSelectedTarget(null);
           setSelectedMeasureNumber(null);
           setSelectedMeasureRect(null);
+          setAllMeasuresSelected(false);
         }
         return;
       }
@@ -3102,6 +3323,11 @@ export const SheetMusicViewer = memo(function SheetMusicViewer({
     inlineTempoSession,
     openChordEditor,
     openLyricEditor,
+    allMeasuresSelected,
+    copiedMeasureXml,
+    handleCopySelectedMeasure,
+    handlePasteSelectedMeasure,
+    handleSelectAllMeasures,
   ]);
 
   const stopPreviewAudio = useCallback(() => {
@@ -3795,38 +4021,175 @@ export const SheetMusicViewer = memo(function SheetMusicViewer({
     }
   };
 
+  const activeXml = authoritativeXml ?? resolvedXml ?? musicxml ?? "";
+  const effectiveNoteCount =
+    notes.length > 0 ? notes.length : activeXml.includes("<pitch>") ? 1 : 0;
+  const effectiveMeasureNums = activeXml ? getMusicXmlMeasureNumbers(activeXml) : [];
+  const effectiveMeasureCount = effectiveMeasureNums.length;
+  const effectiveScoreStructure = activeXml ? extractScoreStructure(activeXml, timeSignature) : null;
+  const effectiveHasPickup =
+    workspaceConfig?.hasPickup ?? effectiveScoreStructure?.hasPickup ?? false;
+  const effectivePickupBeats =
+    workspaceConfig?.pickupBeats ?? effectiveScoreStructure?.pickupBeatsInUnit ?? 1;
+
+  const commonMenuBarProps = {
+    sidebarOpen,
+    onToggleSidebar: () => setSidebarOpen((v) => !v),
+    onOpenSidebarSection: handleOpenSidebarSection,
+    canEdit: Boolean(onMusicXmlChange),
+    editMode,
+    isPlaying,
+    onTogglePlay,
+    onStopPlay,
+    onToggleEditMode: () => {
+      if (!editMode && isPlaying) {
+        onTogglePlay?.();
+      }
+      setEditMode((v) => !v);
+      clearSelectedHighlight();
+      setSelectedTarget(null);
+      setSelectedMeasureNumber(null);
+      setSelectedMeasureRect(null);
+    },
+    onUndo: onUndo
+      ? () => {
+          onUndo();
+          restoreScoreContainerFocus();
+        }
+      : undefined,
+    canUndo,
+    onRedo: onRedo
+      ? () => {
+          onRedo();
+          restoreScoreContainerFocus();
+        }
+      : undefined,
+    canRedo,
+    onCopyMeasure: onMusicXmlChange ? handleCopySelectedMeasure : undefined,
+    onPasteMeasure: onMusicXmlChange ? handlePasteSelectedMeasure : undefined,
+    canPasteMeasure: Boolean(copiedMeasureXml),
+    hasSelectedMeasure: selectedTarget !== null || selectedMeasureNumber !== null,
+    hasSelection: selectedTarget !== null || allMeasuresSelected,
+    onDeleteSelection: onMusicXmlChange ? handleDeleteCurrentSelection : undefined,
+    onSelectAllMeasures: activeXml ? handleSelectAllMeasures : undefined,
+    onNewPlayground: workspaceConfig?.onNewPlayground,
+    onOpenExportCenter: workspaceConfig?.onOpenExportCenter,
+    onQuickExport: workspaceConfig?.onQuickExport,
+    onPrintPdf,
+    isPrintingPdf,
+    canPrintPdf,
+    zoom,
+    onZoomIn: () => setZoom((z) => Math.min(1.6, Number((z + 0.1).toFixed(1)))),
+    onZoomOut: () => setZoom((z) => Math.max(0.5, Number((z - 0.1).toFixed(1)))),
+    onResetZoom: () => setZoom(1.0),
+    canZoomIn: zoom < 1.6,
+    canZoomOut: zoom > 0.5,
+    showReferenceSheet:
+      workspaceConfig?.showReferenceSheet ?? referenceSheetSplit?.enabled ?? false,
+    onToggleReferenceSheet: workspaceConfig?.onToggleReferenceSheet,
+    isFocusMode,
+    onToggleFocusMode,
+    hasChords: chords.length > 0 || /<harmony\b/i.test(activeXml),
+    showChordSymbols: effectiveShowChords,
+    onToggleChordSymbols: handleToggleChords,
+    canToggleMixer: workspaceConfig?.canToggleMixer,
+    mixerOpen: workspaceConfig?.mixerOpen,
+    onToggleMixer: workspaceConfig?.onToggleMixer,
+    followCursor,
+    onToggleFollowCursor: () => setFollowCursor((v) => !v),
+    canSwitchEngine: true,
+    engine,
+    onEngineChange: handleEngineChange,
+    noteInputActive: noteInputMode,
+    onToggleNoteInput: onMusicXmlChange
+      ? () => {
+          if (!editMode) setEditMode(true);
+          setNoteInputMode((v) => !v);
+        }
+      : undefined,
+    onAddMeasure: onMusicXmlChange
+      ? () => {
+          if (!editMode) setEditMode(true);
+          const nextXml = addMeasureToAllParts(activeXml, selectedTarget?.measureNumber);
+          if (nextXml) applyXmlEdit(nextXml);
+        }
+      : undefined,
+    onAddChordSymbol: onMusicXmlChange ? () => openChordEditor() : undefined,
+    onAddLyrics: onMusicXmlChange ? () => openLyricEditor() : undefined,
+    onAddTempoMarking: onMusicXmlChange ? handleAddTempoMarking : undefined,
+    keyFifths,
+    keyMode,
+    noteCount: effectiveNoteCount,
+    onApplyKeyChange: onApplyKeySignature,
+    formatAvailable: Boolean(
+      workspaceConfig?.onTimeSignatureChange ||
+        workspaceConfig?.onPickupChange ||
+        workspaceConfig?.onClefModeChange ||
+        onApplyKeySignature,
+    ),
+    midiSupported: midiController.webMidi.isSupported,
+    midiConnected: midiController.webMidi.status === "connected",
+    onToggleMidiConnection: onMusicXmlChange
+      ? () => {
+          if (midiController.webMidi.status === "connected") {
+            midiController.disconnectMidi();
+          } else {
+            void midiController.webMidi.connect();
+          }
+        }
+      : undefined,
+    micActive: midiController.micActive,
+    onToggleMicInput: onMusicXmlChange
+      ? () => {
+          if (midiController.micActive) {
+            midiController.stopMicInput(false);
+          } else {
+            void midiController.startMicInput();
+          }
+        }
+      : undefined,
+    hasMetronome: midiController.hasMetronomeControls,
+    metronomeEnabled: Boolean(midiController.metronomeSettings?.enabled),
+    onToggleMetronome: midiController.hasMetronomeControls
+      ? midiController.toggleStandaloneMetronome
+      : undefined,
+  };
+
   if (engine === "alphatab") {
     return (
-      <AlphaTabSheetViewer
-        musicxml={musicxml}
-        scoreTitle={scoreTitle}
-        notes={notes}
-        chords={chords}
-        showChordSymbols={showChordSymbols}
-        onToggleChordSymbols={onToggleChordSymbols}
-        playheadSec={playheadSec}
-        isPlaying={isPlaying}
-        tempoBpm={tempoBpm}
-        keyFifths={keyFifths}
-        keyMode={keyMode}
-        onApplyKeySignature={onApplyKeySignature}
-        playbackRate={playbackRate}
-        tracks={tracks}
-        satbSoloVoice={satbSoloVoice}
-        satbMutedVoices={satbMutedVoices}
-        onTogglePlay={onTogglePlay}
-        onStopPlay={onStopPlay}
-        onSeek={onSeek}
-        isFocusMode={isFocusMode}
-        onToggleFocusMode={onToggleFocusMode}
-        engineSwitcher={engineSwitcher}
-        onPrintPdf={onPrintPdf}
-        isPrintingPdf={isPrintingPdf}
-        canPrintPdf={canPrintPdf}
-        printError={printError}
-        playbackSequence={playbackSequence}
-        referenceSheetSplit={referenceSheetSplit}
-      />
+      <div className="space-y-2 w-full min-w-0 max-w-full">
+        <NotationMenuBar {...commonMenuBarProps} />
+        <AlphaTabSheetViewer
+          musicxml={musicxml}
+          scoreTitle={scoreTitle}
+          notes={notes}
+          chords={chords}
+          showChordSymbols={showChordSymbols}
+          onToggleChordSymbols={onToggleChordSymbols}
+          playheadSec={playheadSec}
+          isPlaying={isPlaying}
+          tempoBpm={tempoBpm}
+          keyFifths={keyFifths}
+          keyMode={keyMode}
+          onApplyKeySignature={onApplyKeySignature}
+          playbackRate={playbackRate}
+          tracks={tracks}
+          satbSoloVoice={satbSoloVoice}
+          satbMutedVoices={satbMutedVoices}
+          onTogglePlay={onTogglePlay}
+          onStopPlay={onStopPlay}
+          onSeek={onSeek}
+          isFocusMode={isFocusMode}
+          onToggleFocusMode={onToggleFocusMode}
+          engineSwitcher={engineSwitcher}
+          onPrintPdf={onPrintPdf}
+          isPrintingPdf={isPrintingPdf}
+          canPrintPdf={canPrintPdf}
+          printError={printError}
+          playbackSequence={playbackSequence}
+          referenceSheetSplit={referenceSheetSplit}
+        />
+      </div>
     );
   }
 
@@ -3841,7 +4204,158 @@ export const SheetMusicViewer = memo(function SheetMusicViewer({
     );
   }
 
-  const activeXml = authoritativeXml ?? resolvedXml ?? musicxml ?? "";
+  const noteInfo = selectedTarget && activeXml ? getXmlNoteInfo(activeXml, selectedTarget) : null;
+  const chordSiblings =
+    selectedTarget && activeXml ? getChordSiblingTargets(activeXml, selectedTarget) : [];
+  const focusedMeasureNum = selectedTarget?.measureNumber ?? selectedMeasureNumber;
+  const activeMeasureInfo =
+    focusedMeasureNum !== null && focusedMeasureNum !== undefined && effectiveScoreStructure
+      ? effectiveScoreStructure.measures.find((m) => m.measureNumber === focusedMeasureNum) ?? null
+      : null;
+
+  const applyMeterChange = (payload: MeasureMeterChangePayload) => {
+    const res = setMeasureBeatsOrMeter(activeXml, {
+      measureNumber: payload.measureNumber,
+      mode: payload.mode,
+      beats: payload.beats,
+      beatType: payload.beatType,
+      showMeterChange: payload.showMeterChange,
+      forceTruncate: payload.forceTruncate,
+    });
+    if (!res) return;
+    if (res.requiresOverflowConfirmation) {
+      setPendingOverflow({
+        message: res.overflowMessage || "Shortening this measure will truncate notes.",
+        onConfirmTruncate: () => {
+          setPendingOverflow(null);
+          applyMeterChange({ ...payload, forceTruncate: true });
+        },
+      });
+      return;
+    }
+    setPaletteStatusMsg(null);
+    applyXmlEdit(res.xml, selectedTarget);
+  };
+
+  const handleSelectDuration = (dur: EditableNoteType) => {
+    setAutoDurationEnabled(false);
+    setActiveDuration(dur);
+    if (!selectedTarget) return;
+    const res = setXmlNoteDuration(activeXml, selectedTarget, dur, {
+      rebalanceMeasure: true,
+    });
+    if (res) {
+      if (res.changed) applyXmlEdit(res.xml, res.nextTarget);
+      else if (res.warning) setPaletteStatusMsg(res.warning);
+    }
+  };
+
+  const handleToggleDot = () => {
+    if (selectedTarget) {
+      const res = toggleXmlNoteDot(activeXml, selectedTarget, {
+        rebalanceMeasure: true,
+      });
+      if (res) {
+        setActiveDotted(res.dotted);
+        if (res.changed) applyXmlEdit(res.xml, res.nextTarget);
+        else if (res.warning) setPaletteStatusMsg(res.warning);
+      }
+    } else {
+      setActiveDotted((v) => !v);
+    }
+  };
+
+  const handleToggleRest = () => {
+    if (selectedTarget) {
+      const info = getXmlNoteInfo(activeXml, selectedTarget);
+      if (info && !info.isRest) {
+        const res = convertXmlNoteToRest(activeXml, selectedTarget);
+        if (res) applyXmlEdit(res.xml, res.nextTarget);
+        return;
+      }
+    }
+    setRestInputMode((v) => !v);
+  };
+
+  const handleSelectAccidental = (acc: XmlAccidentalType) => {
+    if (!selectedTarget) return;
+    const res = setXmlNoteAccidental(activeXml, selectedTarget, acc);
+    if (res) applyXmlEdit(res.xml, res.nextTarget);
+  };
+
+  const handleToggleTie = () => {
+    if (!selectedTarget) return;
+    const res = toggleXmlNoteTie(activeXml, selectedTarget);
+    if (res.changed) applyXmlEdit(res.xml, res.nextTarget ?? selectedTarget);
+    else if (res.message) setPaletteStatusMsg(res.message);
+  };
+
+  const handleToggleSlur = () => {
+    if (!selectedTarget) return;
+    const res = toggleXmlNoteSlur(activeXml, selectedTarget);
+    if (res.changed) applyXmlEdit(res.xml, selectedTarget);
+    else if (res.message) setPaletteStatusMsg(res.message);
+  };
+
+  const handleToggleArticulation = (art: XmlArticulationType) => {
+    if (!selectedTarget) return;
+    const res = toggleXmlNoteArticulation(activeXml, selectedTarget, art);
+    if (res) applyXmlEdit(res.xml, selectedTarget);
+  };
+
+  const handleToggleTriplet = () => {
+    if (!selectedTarget) {
+      setActiveTupletActual((prev) => (prev === 3 ? null : 3));
+      return;
+    }
+    const res = toggleXmlNoteTuplet(activeXml, selectedTarget, 3, {
+      rebalanceMeasure: true,
+    });
+    if (res) {
+      setActiveTupletActual(res.actualNotes);
+      if (res.warning) setPaletteStatusMsg(res.warning);
+      else applyXmlEdit(res.xml, res.nextTarget);
+    }
+  };
+
+  const handleFlipStem = () => {
+    if (!selectedTarget) return;
+    const res = flipXmlNoteStem(activeXml, selectedTarget);
+    if (res) applyXmlEdit(res.xml, selectedTarget);
+  };
+
+  const handleSelectVoice = (voice: "1" | "2") => {
+    setActiveVoice(voice);
+    if (!selectedTarget) return;
+    const res = setXmlNoteVoice(activeXml, selectedTarget, voice);
+    if (res) applyXmlEdit(res.xml, selectedTarget);
+  };
+
+  const handleTransposeNote = (semitones: number) => {
+    if (!selectedTarget) return;
+    const res = transposeXmlNote(activeXml, selectedTarget, semitones);
+    if (res) applyXmlEdit(res.xml, res.nextTarget);
+  };
+
+  const handleAddMeasure = () => {
+    const nextXml = addMeasureToAllParts(activeXml, selectedTarget?.measureNumber);
+    if (nextXml) applyXmlEdit(nextXml);
+  };
+
+  const handleDeleteMeasure = () => {
+    const targetMeasure = selectedTarget?.measureNumber ?? selectedMeasureNumber;
+    if (targetMeasure === null || targetMeasure === undefined) return;
+    const isSingleMeasure = effectiveMeasureCount <= 1;
+    const promptText = isSingleMeasure
+      ? `Clear all notes in measure ${targetMeasure} into full-measure rests?`
+      : `Delete measure ${targetMeasure} across all parts?`;
+    if (typeof window.confirm === "function" && !window.confirm(promptText)) {
+      return;
+    }
+    if (commitMeasureDeleteOrClear(targetMeasure)) {
+      restoreScoreContainerFocus();
+    }
+  };
 
   return (
     <div
@@ -3849,407 +4363,191 @@ export const SheetMusicViewer = memo(function SheetMusicViewer({
       data-focus-mode={isFocusMode ? "true" : "false"}
       className={
         isFocusMode
-          ? "fixed inset-0 z-50 flex flex-col gap-3 bg-[#09090F] p-3 sm:p-4 w-screen h-screen overflow-hidden"
-          : "space-y-3 w-full min-w-0 max-w-full"
+          ? "fixed inset-0 z-50 flex flex-col gap-1.5 bg-white dark:bg-[#09090F] p-2 sm:p-3 w-screen h-screen overflow-hidden"
+          : "flex flex-col gap-1.5 w-full min-w-0 max-w-full rounded-xl border border-stone-200 dark:border-[#27273A] overflow-hidden bg-stone-50/40 dark:bg-[#09090F]"
       }
     >
-      <div className="flex flex-wrap items-center justify-between gap-2 shrink-0">
-        <div className="flex flex-wrap items-center gap-2">
-          <span className="text-xs font-medium text-[#A1A1AA]">
-            Sheet Music Notation (OpenSheetMusicDisplay)
-          </span>
-          {onTogglePlay && (
-            <div className="flex items-center gap-1.5">
-              <Button
-                size="sm"
-                onClick={onTogglePlay}
-                title="Play / Stop (Space)"
-                aria-label={isPlaying ? "Pause sheet music" : "Play sheet music"}
-              >
-                {isPlaying ? <Pause className="h-3.5 w-3.5" /> : <Play className="h-3.5 w-3.5" />}
-                {isPlaying ? "Pause" : "Play"}
-              </Button>
-              {onStopPlay && (
-                <Button
-                  size="sm"
-                  variant="secondary"
-                  onClick={onStopPlay}
-                  aria-label="Stop sheet music"
-                >
-                  <Square className="h-3.5 w-3.5" />
-                  Stop
-                </Button>
-              )}
-            </div>
-          )}
-        </div>
-
-        <div className="flex flex-wrap items-center gap-1.5">
-          {engineSwitcher}
-          {onMusicXmlChange && (
-            <button
-              type="button"
-              aria-label="Edit notation"
-              aria-pressed={editMode}
-              onClick={() => {
-                if (!editMode && isPlaying) {
-                  onTogglePlay?.();
-                }
-                setEditMode((v) => !v);
-                clearSelectedHighlight();
-                setSelectedTarget(null);
-                setSelectedMeasureNumber(null);
-                setSelectedMeasureRect(null);
-              }}
-              className={`inline-flex items-center gap-1 h-8 rounded-lg border px-2.5 text-xs transition-colors ${editMode
-                ? "bg-amber-100 text-amber-950 border-amber-400 font-semibold shadow-xs dark:bg-amber-500/20 dark:text-amber-200 dark:border-amber-500/40"
-                : "bg-white hover:bg-stone-100 text-stone-800 border-stone-300 font-medium dark:border-[#27273A] dark:bg-[#11111B] dark:text-[#A1A1AA] dark:hover:text-[#F5F3FF]"
-                }`}
-            >
-              <Pencil className="h-3.5 w-3.5" />
-              Edit Notation
-            </button>
-          )}
-          <button
-            type="button"
-            aria-label="Follow cursor"
-            aria-pressed={followCursor}
-            onClick={() => setFollowCursor((v) => !v)}
-            className={`h-8 rounded-lg border px-2.5 text-xs transition-colors ${followCursor
-              ? "bg-emerald-100 text-emerald-900 border-emerald-400 font-semibold dark:border-emerald-500/40 dark:bg-emerald-500/20 dark:text-emerald-300 dark:font-medium"
-              : "bg-white hover:bg-stone-100 text-stone-800 border-stone-300 font-medium dark:border-[#27273A] dark:bg-[#11111B] dark:text-[#A1A1AA] dark:hover:text-[#F5F3FF]"
-              }`}
-          >
-            Follow Cursor
-          </button>
-          <button
-            type="button"
-            aria-label="Show chord symbols"
-            aria-pressed={effectiveShowChords}
-            onClick={handleToggleChords}
-            className={`h-8 rounded-lg border px-2.5 text-xs transition-colors focus:outline-none focus:ring-2 focus:ring-violet-500/40 ${effectiveShowChords
-              ? "bg-violet-100 text-violet-900 border-violet-400 font-semibold dark:border-[#A78BFA]/60 dark:bg-[#7C3AED]/20 dark:text-[#F5F3FF] dark:font-medium"
-              : "bg-white hover:bg-stone-100 text-stone-800 border-stone-300 font-medium dark:border-[#27273A] dark:bg-[#11111B] dark:text-[#A1A1AA] dark:hover:text-[#F5F3FF]"
-              }`}
-          >
-            Chords
-          </button>
-          {onApplyKeySignature && (
-            <KeySignatureControl
-              compact
-              fifths={keyFifths}
-              mode={keyMode}
-              noteCount={
-                notes.length > 0
-                  ? notes.length
-                  : (authoritativeXml ?? resolvedXml ?? musicxml)?.includes("<pitch>")
-                    ? 1
-                    : 0
-              }
-              onApplyKeyChange={onApplyKeySignature}
-            />
-          )}
-          <Button
-            size="sm"
-            variant="secondary"
-            aria-label="Zoom out notation"
-            onClick={() => setZoom((z) => Math.max(0.5, Number((z - 0.1).toFixed(1))))}
-          >
-            <ZoomOut className="h-3.5 w-3.5" />
-          </Button>
-          <span className="w-12 text-center font-mono text-xs text-[#A1A1AA]">{Math.round(zoom * 100)}%</span>
-          <Button
-            size="sm"
-            variant="secondary"
-            aria-label="Zoom in notation"
-            onClick={() => setZoom((z) => Math.min(1.6, Number((z + 0.1).toFixed(1))))}
-          >
-            <ZoomIn className="h-3.5 w-3.5" />
-          </Button>
-          {onPrintPdf && (
-            <Button
-              size="sm"
-              variant="secondary"
-              onClick={onPrintPdf}
-              disabled={!canPrintPdf || isPrintingPdf}
-              title="Print Sheet Music (Ctrl+P / Cmd+P)"
-              aria-label="Print Sheet Music"
-              data-testid="sheet-print-button"
-            >
-              {isPrintingPdf ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Printer className="h-3.5 w-3.5" />}
-              <span className="hidden sm:inline">{isPrintingPdf ? "Preparing..." : "Print"}</span>
-            </Button>
-          )}
-          {onToggleFocusMode && (
-            <Button
-              size="sm"
-              variant={isFocusMode ? "primary" : "secondary"}
-              onClick={onToggleFocusMode}
-              title={isFocusMode ? "Exit Focus" : "Maximize"}
-              aria-label={isFocusMode ? "Exit Focus" : "Maximize"}
-            >
-              {isFocusMode ? <Minimize2 className="h-3.5 w-3.5" /> : <Maximize2 className="h-3.5 w-3.5" />}
-              {isFocusMode && <span>Exit Focus</span>}
-            </Button>
-          )}
-        </div>
-      </div>
+      {/* Area 1: Slim Top Menu Bar */}
+      <NotationMenuBar {...commonMenuBarProps} />
 
       {printError && (
         <div
           role="alert"
-          className="rounded-lg border border-red-300 bg-red-50 px-3 py-2 text-xs text-red-900 font-medium dark:border-red-500/30 dark:bg-red-500/10 dark:text-red-200"
+          className="mx-2 rounded-lg border border-red-300 bg-red-50 px-3 py-2 text-xs text-red-900 font-medium dark:border-red-500/30 dark:bg-red-500/10 dark:text-red-200"
         >
           {printError}
         </div>
       )}
 
-      {/* MuseScore-Style Notation Command Palette & Inline MIDI Controls */}
-      {editMode && (() => {
-        const noteInfo = selectedTarget && activeXml ? getXmlNoteInfo(activeXml, selectedTarget) : null;
-        const scoreStructure = activeXml ? extractScoreStructure(activeXml, timeSignature) : null;
-        const focusedMeasureNum = selectedTarget?.measureNumber ?? selectedMeasureNumber;
-        const activeMeasureInfo =
-          focusedMeasureNum !== null && focusedMeasureNum !== undefined && scoreStructure
-            ? scoreStructure.measures.find((m) => m.measureNumber === focusedMeasureNum) ?? null
-            : null;
-        const applyMeterChange = (payload: MeasureMeterChangePayload) => {
-          const res = setMeasureBeatsOrMeter(activeXml, {
-            measureNumber: payload.measureNumber,
-            mode: payload.mode,
-            beats: payload.beats,
-            beatType: payload.beatType,
-            showMeterChange: payload.showMeterChange,
-            forceTruncate: payload.forceTruncate,
-          });
-          if (!res) return;
-          if (res.requiresOverflowConfirmation) {
-            setPendingOverflow({
-              message: res.overflowMessage || "Shortening this measure will truncate notes.",
-              onConfirmTruncate: () => {
-                setPendingOverflow(null);
-                applyMeterChange({ ...payload, forceTruncate: true });
-              },
-            });
-            return;
-          }
-          setPaletteStatusMsg(null);
-          applyXmlEdit(res.xml, selectedTarget);
-        };
-        return (
-          <div className="space-y-2 shrink-0">
-            <NotationCommandPalette
-              isPlaying={isPlaying}
-              noteInputMode={noteInputMode}
-              onToggleNoteInputMode={() => setNoteInputMode((v) => !v)}
-              restInputMode={restInputMode}
-              autoDurationEnabled={autoDurationEnabled}
-              activeTupletActual={activeTupletActual}
-              activeDuration={activeDuration}
-              activeDotted={activeDotted}
-              activeVoice={activeVoice}
-              keyFifths={keyFifths}
-              selectedTarget={selectedTarget}
-              selectedMeasureNumber={selectedMeasureNumber}
-              noteInfo={noteInfo}
-              statusMessage={paletteStatusMsg}
-              hideInlineMetaControls={externalToolbarControls}
-              canUndo={canUndo}
-              canRedo={canRedo}
-              onUndo={
-                onUndo
-                  ? () => {
-                      onUndo();
-                      restoreScoreContainerFocus();
-                    }
-                  : undefined
-              }
-              onRedo={
-                onRedo
-                  ? () => {
-                      onRedo();
-                      restoreScoreContainerFocus();
-                    }
-                  : undefined
-              }
-              activeMeasureInfo={activeMeasureInfo}
-              popoverResetTick={popoverResetTick}
-              pendingOverflow={pendingOverflow}
-              onDismissOverflow={() => setPendingOverflow(null)}
-              onApplyMeasureMeter={applyMeterChange}
-              onToggleRepeatBarline={(measureNum, kind, count) => {
-                const res = toggleMeasureRepeatBarline(activeXml, measureNum, kind, count);
-                if (!res) return;
-                applyXmlEdit(res.xml, selectedTarget, res.message ?? null);
-              }}
-              onSetRepeatCount={(measureNum, count) => {
-                const next = setMeasureRepeatCount(activeXml, measureNum, count);
-                if (next) applyXmlEdit(next, selectedTarget);
-              }}
-              onSetVoltaEnding={(measureNum, action) => {
-                const res = setMeasureVoltaEnding(activeXml, measureNum, action);
-                if (!res) return;
-                applyXmlEdit(res.xml, selectedTarget, res.warning ?? null);
-              }}
-              onToggleNavigationMarker={(measureNum, marker: NavigationMarkerType) => {
-                const res = toggleMeasureNavigationMarker(activeXml, measureNum, marker);
-                if (!res) return;
-                applyXmlEdit(res.xml, selectedTarget, res.warning ?? null);
-              }}
-              onOpenChordEditor={() => {
-                openChordEditor();
-              }}
-              onOpenLyricEditor={() => {
-                openLyricEditor();
-              }}
-              isChordEditorOpen={Boolean(inlineChordSession)}
-              isLyricEditorOpen={Boolean(inlineLyricSession)}
-              onSelectDuration={(dur) => {
-                setAutoDurationEnabled(false);
-                setActiveDuration(dur);
-                if (!selectedTarget) return;
-                const res = setXmlNoteDuration(activeXml, selectedTarget, dur, {
-                  rebalanceMeasure: true,
-                });
-                if (res) {
-                  if (res.changed) applyXmlEdit(res.xml, res.nextTarget);
-                  else if (res.warning) setPaletteStatusMsg(res.warning);
-                }
-              }}
-              onToggleDot={() => {
-                if (selectedTarget) {
-                  const res = toggleXmlNoteDot(activeXml, selectedTarget, {
-                    rebalanceMeasure: true,
-                  });
-                  if (res) {
-                    setActiveDotted(res.dotted);
-                    if (res.changed) applyXmlEdit(res.xml, res.nextTarget);
-                    else if (res.warning) setPaletteStatusMsg(res.warning);
+      {/* Area 2: Single-Row Note Input & Transport Toolbar + Mic Status */}
+      {editMode && (
+        <div className="flex flex-col gap-1 shrink-0">
+          <NotationCommandPalette
+            isPlaying={isPlaying}
+            noteInputMode={noteInputMode}
+            onToggleNoteInputMode={() => setNoteInputMode((v) => !v)}
+            restInputMode={restInputMode}
+            autoDurationEnabled={autoDurationEnabled}
+            activeTupletActual={activeTupletActual}
+            activeDuration={activeDuration}
+            activeDotted={activeDotted}
+            activeVoice={activeVoice}
+            keyFifths={keyFifths}
+            selectedTarget={selectedTarget}
+            selectedMeasureNumber={selectedMeasureNumber}
+            noteInfo={noteInfo}
+            statusMessage={paletteStatusMsg}
+            hideInlineMetaControls={externalToolbarControls}
+            canUndo={canUndo}
+            canRedo={canRedo}
+            onUndo={
+              onUndo
+                ? () => {
+                    onUndo();
+                    restoreScoreContainerFocus();
                   }
-                } else {
-                  setActiveDotted((v) => !v);
-                }
-              }}
-              onToggleRest={() => {
-                if (selectedTarget) {
-                  const info = getXmlNoteInfo(activeXml, selectedTarget);
-                  if (info && !info.isRest) {
-                    const res = convertXmlNoteToRest(activeXml, selectedTarget);
-                    if (res) applyXmlEdit(res.xml, res.nextTarget);
-                    return;
+                : undefined
+            }
+            onRedo={
+              onRedo
+                ? () => {
+                    onRedo();
+                    restoreScoreContainerFocus();
                   }
-                }
-                setRestInputMode((v) => !v);
-              }}
-              onSelectAccidental={(acc: XmlAccidentalType) => {
-                if (!selectedTarget) return;
-                const res = setXmlNoteAccidental(activeXml, selectedTarget, acc);
-                if (res) applyXmlEdit(res.xml, res.nextTarget);
-              }}
-              onToggleTie={() => {
-                if (!selectedTarget) return;
-                const res = toggleXmlNoteTie(activeXml, selectedTarget);
-                if (res.changed) applyXmlEdit(res.xml, res.nextTarget ?? selectedTarget);
-                else if (res.message) setPaletteStatusMsg(res.message);
-              }}
-              onToggleSlur={() => {
-                if (!selectedTarget) return;
-                const res = toggleXmlNoteSlur(activeXml, selectedTarget);
-                if (res.changed) applyXmlEdit(res.xml, selectedTarget);
-                else if (res.message) setPaletteStatusMsg(res.message);
-              }}
-              onToggleArticulation={(art: XmlArticulationType) => {
-                if (!selectedTarget) return;
-                const res = toggleXmlNoteArticulation(activeXml, selectedTarget, art);
-                if (res) applyXmlEdit(res.xml, selectedTarget);
-              }}
-              onToggleTriplet={() => {
-                if (!selectedTarget) {
-                  setActiveTupletActual((prev) => (prev === 3 ? null : 3));
-                  return;
-                }
-                const res = toggleXmlNoteTuplet(activeXml, selectedTarget, 3, {
-                  rebalanceMeasure: true,
-                });
-                if (res) {
-                  setActiveTupletActual(res.actualNotes);
-                  if (res.warning) setPaletteStatusMsg(res.warning);
-                  else applyXmlEdit(res.xml, res.nextTarget);
-                }
-              }}
-              onFlipStem={() => {
-                if (!selectedTarget) return;
-                const res = flipXmlNoteStem(activeXml, selectedTarget);
-                if (res) applyXmlEdit(res.xml, selectedTarget);
-              }}
-              onSelectVoice={(voice) => {
-                setActiveVoice(voice);
-                if (!selectedTarget) return;
-                const res = setXmlNoteVoice(activeXml, selectedTarget, voice);
-                if (res) applyXmlEdit(res.xml, selectedTarget);
-              }}
-              onTranspose={(semitones) => {
-                if (!selectedTarget) return;
-                const res = transposeXmlNote(activeXml, selectedTarget, semitones);
-                if (res) applyXmlEdit(res.xml, res.nextTarget);
-              }}
-              onAddMeasure={() => {
-                const nextXml = addMeasureToAllParts(activeXml, selectedTarget?.measureNumber);
-                if (nextXml) applyXmlEdit(nextXml);
-              }}
-              onDeleteMeasure={() => {
-                const targetMeasure = selectedTarget?.measureNumber ?? selectedMeasureNumber;
-                if (targetMeasure === null || targetMeasure === undefined) return;
-                const isSingleMeasure = getMusicXmlMeasureNumbers(activeXml).length <= 1;
-                const promptText = isSingleMeasure
-                  ? `Clear all notes in measure ${targetMeasure} into full-measure rests?`
-                  : `Delete measure ${targetMeasure} across all parts?`;
-                if (
-                  typeof window.confirm === "function" &&
-                  !window.confirm(promptText)
-                ) {
-                  return;
-                }
-                if (commitMeasureDeleteOrClear(targetMeasure)) {
-                  restoreScoreContainerFocus();
-                }
-              }}
-            />
-            {onMusicXmlChange && (
-              <NotationMidiBar
-                isActiveTab={isActiveTab}
-                activeXml={activeXml}
-                tempoBpm={tempoBpm}
-                timeSignature={timeSignature}
-                clefMode={clefMode}
-                activeDuration={activeDuration}
-                activeDotted={activeDotted}
-                activeVoice={activeVoice}
-                restInputMode={restInputMode}
-                autoDurationEnabled={autoDurationEnabled}
-                onAutoDurationChange={setAutoDurationEnabled}
-                onAutoDetectedDuration={(dur, dotted) => {
-                  setActiveDuration(dur);
-                  setActiveDotted(dotted);
-                }}
-                selectedTarget={selectedTarget}
-                metronomeSettings={metronomeSettings}
-                onMetronomeSettingsChange={onMetronomeSettingsChange}
-                onTempoChange={onTempoChange}
-                onCommitXml={(nextXml, nextTarget) => applyXmlEdit(nextXml, nextTarget)}
-              />
-            )}
-          </div>
-        );
-      })()}
+                : undefined
+            }
+            onSelectDuration={handleSelectDuration}
+            onToggleDot={handleToggleDot}
+            onToggleRest={handleToggleRest}
+            onSelectAccidental={handleSelectAccidental}
+            onToggleTie={handleToggleTie}
+            onToggleSlur={handleToggleSlur}
+            onToggleArticulation={handleToggleArticulation}
+            onToggleTriplet={handleToggleTriplet}
+            onFlipStem={handleFlipStem}
+            onSelectVoice={handleSelectVoice}
+            midiController={midiController}
+            onTogglePlay={onTogglePlay}
+            onStopPlay={onStopPlay}
+          />
+          {onMusicXmlChange && <NotationMicStatusStrip controller={midiController} />}
+        </div>
+      )}
 
       {renderError && (
-        <div className="rounded-lg border border-red-500/30 bg-red-500/10 p-3 text-xs text-red-300">
+        <div className="mx-2 rounded-lg border border-red-500/30 bg-red-500/10 p-3 text-xs text-red-300">
           {renderError}
         </div>
       )}
 
-      <ReferenceSplitLayout config={referenceSheetSplit} isFocusMode={isFocusMode}>
+      {/* Area 3: Left Inspector Sidebar + Score Canvas (with optional Reference Split) */}
+      <div className="flex flex-1 min-h-0 min-w-0 items-stretch">
+        {sidebarOpen && (
+          <NotationInspectorSidebar
+            activeTab={sidebarTab}
+            onTabChange={setSidebarTab}
+            expandedAccordions={expandedAccordions}
+            onToggleAccordion={toggleAccordion}
+            width={sidebarWidth}
+            onWidthChange={setSidebarWidth}
+            scoreTitle={scoreTitle || "Untitled Score"}
+            measureCount={effectiveMeasureCount}
+            tempoBpm={tempoBpm}
+            timeSignature={timeSignature}
+            clefMode={clefMode}
+            keyFifths={keyFifths}
+            keyMode={keyMode}
+            noteCount={effectiveNoteCount}
+            hasPickup={effectiveHasPickup}
+            pickupBeats={effectivePickupBeats}
+            onApplyKeyChange={onApplyKeySignature}
+            onTimeSignatureChange={workspaceConfig?.onTimeSignatureChange}
+            onPickupChange={workspaceConfig?.onPickupChange}
+            onClefModeChange={workspaceConfig?.onClefModeChange}
+            isPlaying={isPlaying}
+            editMode={editMode}
+            activeDuration={activeDuration}
+            activeDotted={activeDotted}
+            activeVoice={activeVoice}
+            selectedTarget={selectedTarget}
+            selectedMeasureNumber={selectedMeasureNumber}
+            noteInfo={noteInfo}
+            chordSiblings={chordSiblings}
+            onSelectTarget={(nextTarget) => {
+              selectedTargetRef.current = nextTarget;
+              setSelectedTarget(nextTarget);
+              if (nextTarget.pitchMidi !== null) {
+                midiSynth.auditionNotes([nextTarget.pitchMidi]);
+              }
+              const matchedHb = findRenderedHitboxForTarget(nextTarget);
+              if (matchedHb) {
+                applySelectedHighlight(matchedHb.el);
+              }
+            }}
+            activeMeasureInfo={activeMeasureInfo}
+            popoverResetTick={popoverResetTick}
+            pendingOverflow={pendingOverflow}
+            onDismissOverflow={() => setPendingOverflow(null)}
+            onSelectAccidental={handleSelectAccidental}
+            onToggleTie={handleToggleTie}
+            onToggleSlur={handleToggleSlur}
+            onToggleArticulation={handleToggleArticulation}
+            onFlipStem={handleFlipStem}
+            onSelectVoice={handleSelectVoice}
+            onTranspose={handleTransposeNote}
+            onAddMeasure={handleAddMeasure}
+            onDeleteMeasure={handleDeleteMeasure}
+            onCopyMeasure={onMusicXmlChange ? handleCopySelectedMeasure : undefined}
+            onPasteMeasure={onMusicXmlChange ? handlePasteSelectedMeasure : undefined}
+            canPasteMeasure={Boolean(copiedMeasureXml)}
+            onApplyMeasureMeter={onMusicXmlChange ? applyMeterChange : undefined}
+            onToggleRepeatBarline={
+              onMusicXmlChange
+                ? (measureNum, kind, count) => {
+                    const res = toggleMeasureRepeatBarline(activeXml, measureNum, kind, count);
+                    if (!res) return;
+                    applyXmlEdit(res.xml, selectedTarget, res.message ?? null);
+                  }
+                : undefined
+            }
+            onSetRepeatCount={
+              onMusicXmlChange
+                ? (measureNum, count) => {
+                    const next = setMeasureRepeatCount(activeXml, measureNum, count);
+                    if (next) applyXmlEdit(next, selectedTarget);
+                  }
+                : undefined
+            }
+            onSetVoltaEnding={
+              onMusicXmlChange
+                ? (measureNum, action) => {
+                    const res = setMeasureVoltaEnding(activeXml, measureNum, action);
+                    if (!res) return;
+                    applyXmlEdit(res.xml, selectedTarget, res.warning ?? null);
+                  }
+                : undefined
+            }
+            onToggleNavigationMarker={
+              onMusicXmlChange
+                ? (measureNum, marker: NavigationMarkerType) => {
+                    const res = toggleMeasureNavigationMarker(activeXml, measureNum, marker);
+                    if (!res) return;
+                    applyXmlEdit(res.xml, selectedTarget, res.warning ?? null);
+                  }
+                : undefined
+            }
+            onOpenChordEditor={onMusicXmlChange ? () => openChordEditor() : undefined}
+            onOpenLyricEditor={onMusicXmlChange ? () => openLyricEditor() : undefined}
+            onAddTempoMarking={onMusicXmlChange ? handleAddTempoMarking : undefined}
+            isChordEditorOpen={Boolean(inlineChordSession)}
+            isLyricEditorOpen={Boolean(inlineLyricSession)}
+            midiController={midiController}
+            onTempoChange={onTempoChange}
+          />
+        )}
+
+        <div className="flex-1 min-w-0 flex flex-col">
+          <ReferenceSplitLayout config={referenceSheetSplit} isFocusMode={isFocusMode}>
         <div
           ref={scrollContainerRef}
           tabIndex={-1}
@@ -4438,6 +4736,8 @@ export const SheetMusicViewer = memo(function SheetMusicViewer({
           </div>
         </div>
       </ReferenceSplitLayout>
+        </div>
+      </div>
     </div>
   );
 });

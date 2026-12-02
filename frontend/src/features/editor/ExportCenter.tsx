@@ -32,7 +32,7 @@ interface ExportCenterProps {
   onToggleTranscribedBy?: (value: boolean) => void;
 }
 
-type ExportFormatId =
+export type ExportFormatId =
   | "midi"
   | "musicxml"
   | "mxl"

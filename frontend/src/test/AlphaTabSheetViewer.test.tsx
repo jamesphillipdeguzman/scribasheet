@@ -570,8 +570,8 @@ describe("AlphaTab native ScoreLoader & SATB integration", () => {
     }
     expect(screen.getByTestId("sheet-music-viewer")).toBeInTheDocument();
 
-    const alphaTabBtn = screen.getByRole("button", { name: "AlphaTab" });
-    fireEvent.click(alphaTabBtn);
+    fireEvent.click(screen.getByTestId("notation-menu-view"));
+    fireEvent.click(screen.getByRole("menuitem", { name: /Guitar Tab View \(alphaTab\)/i }));
     if (typeof window !== "undefined" && window.localStorage?.getItem) {
       expect(window.localStorage.getItem("scribasheet:notation_engine")).toBe("alphatab");
     }
@@ -667,8 +667,9 @@ describe("AlphaTab native ScoreLoader & SATB integration", () => {
       expect(osmdTracker.instances[0].renderCalls).toBe(1);
     });
 
-    // Toggle OSMD -> AlphaTab: disposes OSMD instance
-    fireEvent.click(screen.getByRole("button", { name: "AlphaTab" }));
+    // Toggle OSMD -> AlphaTab via View menu: disposes OSMD instance
+    fireEvent.click(screen.getByTestId("notation-menu-view"));
+    fireEvent.click(screen.getByRole("menuitem", { name: /Guitar Tab View \(alphaTab\)/i }));
     expect(osmdTracker.instances[0].disposeCalls).toBe(1);
     expect(screen.getByTestId("alphatab-sheet-music-viewer")).toBeInTheDocument();
 
@@ -683,7 +684,8 @@ describe("AlphaTab native ScoreLoader & SATB integration", () => {
     expect(osmdTracker.instances[1].container.isConnected).toBe(true);
 
     // Toggle again OSMD -> AlphaTab -> OSMD
-    fireEvent.click(screen.getByRole("button", { name: "AlphaTab" }));
+    fireEvent.click(screen.getByTestId("notation-menu-view"));
+    fireEvent.click(screen.getByRole("menuitem", { name: /Guitar Tab View \(alphaTab\)/i }));
     expect(osmdTracker.instances[1].disposeCalls).toBe(1);
     fireEvent.click(screen.getByRole("button", { name: "OSMD" }));
     await waitFor(() => {
@@ -708,7 +710,8 @@ describe("AlphaTab native ScoreLoader & SATB integration", () => {
     });
 
     // Switch to AlphaTab and back to OSMD before the first load resolves
-    fireEvent.click(screen.getByRole("button", { name: "AlphaTab" }));
+    fireEvent.click(screen.getByTestId("notation-menu-view"));
+    fireEvent.click(screen.getByRole("menuitem", { name: /Guitar Tab View \(alphaTab\)/i }));
     fireEvent.click(screen.getByRole("button", { name: "OSMD" }));
 
     await waitFor(() => {

@@ -1,22 +1,16 @@
 import { useState } from "react";
 import {
-  ArrowDown,
-  ArrowUp,
   FlipVertical2,
   HelpCircle,
-  MessageSquareText,
-  Music2,
+  Pause,
   Pencil,
-  Plus,
+  Play,
+  Radio,
   Redo2,
-  Trash2,
+  Square,
   Undo2,
 } from "lucide-react";
-import {
-  MeasureMeterControl,
-  type MeasureMeterChangePayload,
-  type PendingOverflowWarning,
-} from "@/features/editor/MeasureMeterControl";
+import { clampTempoBpm, MAX_TEMPO_BPM, MIN_TEMPO_BPM } from "@/features/editor/autoDurationUtils";
 import {
   type EditableNoteType,
   type XmlAccidentalType,
@@ -24,11 +18,10 @@ import {
   type XmlNoteInfo,
   type XmlNoteTarget,
 } from "@/features/editor/musicXmlEditor";
-import { type MeasureStructureInfo, type NavigationMarkerType } from "@/features/editor/musicXmlStructure";
-import { RepeatPaletteControl } from "@/features/editor/RepeatPaletteControl";
+import { type NotationMidiController } from "@/features/editor/useNotationMidiController";
 import { midiToNoteName } from "@/lib/utils";
 
-const DURATION_PALETTE_ITEMS: Array<{
+export const DURATION_PALETTE_ITEMS: Array<{
   type: EditableNoteType;
   label: string;
   glyph: string;
@@ -45,7 +38,7 @@ const DURATION_PALETTE_ITEMS: Array<{
   { type: "long", label: "Longa", glyph: "𝅛", shortcut: "9" },
 ];
 
-const ACCIDENTAL_ITEMS: Array<{
+export const ACCIDENTAL_ITEMS: Array<{
   acc: XmlAccidentalType;
   symbol: string;
   label: string;
@@ -57,7 +50,7 @@ const ACCIDENTAL_ITEMS: Array<{
   { acc: "double-sharp", symbol: "𝄪", label: "Set accidental double-sharp" },
 ];
 
-const ARTICULATION_ITEMS: Array<{
+export const ARTICULATION_ITEMS: Array<{
   id: XmlArticulationType;
   symbol: string;
   label: string;
@@ -66,10 +59,15 @@ const ARTICULATION_ITEMS: Array<{
   { id: "marcato", symbol: "^", label: "Marcato articulation", title: "Marcato (^)" },
   { id: "accent", symbol: ">", label: "Accent articulation", title: "Accent (>)" },
   { id: "tenuto", symbol: "–", label: "Tenuto articulation", title: "Tenuto (-)" },
-  { id: "staccato", symbol: "•", label: "Staccato articulation", title: "Staccato (.) — articulation, separate from augmentation dot" },
+  {
+    id: "staccato",
+    symbol: "•",
+    label: "Staccato articulation",
+    title: "Staccato (.) — articulation, separate from augmentation dot",
+  },
 ];
 
-interface NotationCommandPaletteProps {
+export interface NotationCommandPaletteProps {
   isPlaying: boolean;
   noteInputMode: boolean;
   onToggleNoteInputMode: () => void;
@@ -99,22 +97,9 @@ interface NotationCommandPaletteProps {
   onToggleTriplet: () => void;
   onFlipStem: () => void;
   onSelectVoice: (voice: "1" | "2") => void;
-  onTranspose: (semitones: number) => void;
-  onAddMeasure: () => void;
-  onDeleteMeasure: () => void;
-  activeMeasureInfo?: MeasureStructureInfo | null;
-  popoverResetTick?: number;
-  pendingOverflow?: PendingOverflowWarning | null;
-  onDismissOverflow?: () => void;
-  onApplyMeasureMeter?: (payload: MeasureMeterChangePayload) => void;
-  onToggleRepeatBarline?: (measureNumber: number, kind: "forward" | "backward" | "both", repeatCount: number) => void;
-  onSetRepeatCount?: (measureNumber: number, repeatCount: number) => void;
-  onSetVoltaEnding?: (measureNumber: number, action: "start_1" | "start_2" | "end_ending" | "clear_ending") => void;
-  onToggleNavigationMarker?: (measureNumber: number, marker: NavigationMarkerType) => void;
-  onOpenChordEditor?: () => void;
-  onOpenLyricEditor?: () => void;
-  isChordEditorOpen?: boolean;
-  isLyricEditorOpen?: boolean;
+  midiController?: NotationMidiController;
+  onTogglePlay?: () => void;
+  onStopPlay?: () => void;
 }
 
 export function formatNotationSelectionReadout(params: {
@@ -216,26 +201,14 @@ export function NotationCommandPalette({
   onToggleTriplet,
   onFlipStem,
   onSelectVoice,
-  onTranspose,
-  onAddMeasure,
-  onDeleteMeasure,
-  activeMeasureInfo = null,
-  popoverResetTick = 0,
-  pendingOverflow = null,
-  onDismissOverflow,
-  onApplyMeasureMeter,
-  onToggleRepeatBarline,
-  onSetRepeatCount,
-  onSetVoltaEnding,
-  onToggleNavigationMarker,
-  onOpenChordEditor,
-  onOpenLyricEditor,
-  isChordEditorOpen = false,
-  isLyricEditorOpen = false,
+  midiController,
+  onTogglePlay,
+  onStopPlay,
 }: NotationCommandPaletteProps) {
   const [showShortcuts, setShowShortcuts] = useState(false);
 
   const hasSelection = Boolean(selectedTarget);
+  const lockedByPlayback = isPlaying;
   const currentDuration = autoDurationEnabled
     ? activeDuration
     : (noteInfo?.durationType ?? activeDuration);
@@ -247,7 +220,7 @@ export function NotationCommandPalette({
   const currentVoice = noteInfo?.voice === "2" ? "2" : noteInfo ? "1" : activeVoice;
 
   const btnClass = (isActive: boolean, isDisabled: boolean) =>
-    `inline-flex items-center justify-center gap-1 h-7 min-w-[28px] rounded-md border px-2 text-xs transition-colors focus:outline-none focus:ring-2 focus:ring-violet-500/40 ${
+    `inline-flex items-center justify-center gap-0.5 h-7 min-w-[24px] rounded border px-1.5 text-[11px] whitespace-nowrap transition-colors focus:outline-none focus:ring-2 focus:ring-violet-500/40 ${
       isDisabled
         ? "bg-stone-100 text-stone-500 border-stone-200 cursor-not-allowed dark:bg-white/5 dark:text-slate-500 dark:border-white/10"
         : isActive
@@ -255,7 +228,7 @@ export function NotationCommandPalette({
           : "bg-white hover:bg-stone-100 text-stone-800 border-stone-300 font-medium dark:bg-[#11111B] dark:hover:bg-white/10 dark:text-slate-200 dark:border-[#27273A]"
     }`;
 
-  const groupSep = "flex flex-wrap items-center gap-1 border-l border-amber-300/70 pl-2 dark:border-[#27273A]";
+  const groupSep = "flex items-center gap-0.5 border-l border-amber-300/70 pl-1.5 shrink-0 dark:border-[#27273A]";
 
   const selectionText = formatNotationSelectionReadout({
     selectedTarget,
@@ -265,151 +238,148 @@ export function NotationCommandPalette({
     keyFifths,
   });
 
-  if (isPlaying) {
-    return (
-      <div
-        data-testid="notation-edit-toolbar"
-        className="flex items-center justify-between gap-2 rounded-lg bg-amber-50/90 border border-amber-300 px-3 py-2 text-xs shrink-0 dark:bg-amber-500/10 dark:border-amber-500/25"
-      >
-        <span className="text-amber-950 font-medium dark:text-amber-300">
-          Pause playback before editing notation.
-        </span>
-      </div>
-    );
-  }
-
   return (
     <div
       data-testid="notation-edit-toolbar"
-      className="space-y-2 rounded-xl bg-amber-50/90 border border-amber-300 px-3 py-2.5 text-xs shrink-0 dark:bg-amber-500/10 dark:border-amber-500/25"
+      className="flex flex-col gap-1 border-b bg-amber-50/90 border-amber-300 px-2.5 py-1.5 text-xs shrink-0 dark:bg-amber-500/10 dark:border-amber-500/25"
     >
-      {/* Row 1: Note Input, Durations, Dot/Rest, Accidentals */}
-      <div className="flex flex-wrap items-center gap-2">
-        <button
-          type="button"
-          aria-label="Note input mode"
-          aria-pressed={noteInputMode}
-          title="Note Input Mode (N)"
-          data-testid="palette-note-input-btn"
-          onClick={onToggleNoteInputMode}
-          className={btnClass(noteInputMode, false)}
-        >
-          <Pencil className="h-3 w-3" />
-          <span>Note Input</span>
-          <kbd className="ml-0.5 rounded bg-black/15 px-1 text-[10px]">N</kbd>
-        </button>
-
-        <div className={groupSep} role="group" aria-label="Note durations">
-          {DURATION_PALETTE_ITEMS.map((item) => (
-            <button
-              key={item.type}
-              type="button"
-              aria-label={`Set duration ${item.type}`}
-              aria-pressed={currentDuration === item.type}
-              title={`${item.label} note (Shortcut: ${item.shortcut})`}
-              className={btnClass(currentDuration === item.type, false)}
-              onClick={() => onSelectDuration(item.type)}
-            >
-              <span className="text-sm leading-none">{item.glyph}</span>
-              <span className="hidden xl:inline">{item.label}</span>
-              <span className="text-[10px] opacity-65">{item.shortcut}</span>
-            </button>
-          ))}
-        </div>
-
-        <div className={groupSep} role="group" aria-label="Augmentation dot and rest">
+      {/* Single-row MuseScore Note Input + Transport Bar */}
+      <div className="flex flex-nowrap items-center justify-between gap-2 overflow-x-auto">
+        {/* Left: Compact Note Entry Controls */}
+        <div className="flex flex-nowrap items-center gap-1.5 shrink-0">
           <button
             type="button"
-            aria-label="Toggle augmentation dot"
-            aria-pressed={currentDotted}
-            title="Augmentation Dot (.) — extends duration by 1.5×"
-            data-testid="palette-dot-btn"
-            className={btnClass(currentDotted, false)}
-            onClick={onToggleDot}
+            disabled={lockedByPlayback}
+            aria-label="Note input mode"
+            aria-pressed={noteInputMode}
+            title="Note Input Mode (N)"
+            data-testid="palette-note-input-btn"
+            onClick={onToggleNoteInputMode}
+            className={btnClass(noteInputMode, lockedByPlayback)}
           >
-            <span className="font-bold">d.</span>
-            <span className="hidden sm:inline">Dot</span>
+            <Pencil className="h-3 w-3" />
+            <span>N</span>
           </button>
-          <button
-            type="button"
-            disabled={!hasSelection && !noteInputMode}
-            aria-label="Convert note to rest"
-            title="Rest mode in Note Input, or convert note to rest (0)"
-            data-testid="palette-rest-btn"
-            className={btnClass(Boolean(noteInfo?.isRest || ((!hasSelection || noteInfo?.isRest) && restInputMode)), !hasSelection && !noteInputMode)}
-            onClick={onToggleRest}
-          >
-            <span>Rest</span>
-            <kbd className="rounded bg-black/10 px-1 text-[10px]">0</kbd>
-          </button>
-        </div>
 
-        <div className={groupSep} role="group" aria-label="Accidentals">
-          {ACCIDENTAL_ITEMS.map((item) => (
+          <div className={groupSep} role="group" aria-label="Note durations">
+            {DURATION_PALETTE_ITEMS.map((item) => (
+              <button
+                key={item.type}
+                type="button"
+                disabled={lockedByPlayback}
+                aria-label={`Set duration ${item.type}`}
+                aria-pressed={currentDuration === item.type}
+                title={`${item.label} note (Shortcut: ${item.shortcut})`}
+                className={btnClass(currentDuration === item.type, lockedByPlayback)}
+                onClick={() => onSelectDuration(item.type)}
+              >
+                <span className="text-[13px] leading-none">{item.glyph}</span>
+                <span className="text-[9px] opacity-65">{item.shortcut}</span>
+              </button>
+            ))}
+          </div>
+
+          <div className={groupSep} role="group" aria-label="Augmentation dot and rest">
             <button
-              key={item.acc}
               type="button"
-              disabled={!hasSelection}
-              aria-label={item.label}
-              aria-pressed={noteInfo?.accidental === item.acc}
-              title={item.label}
-              className={btnClass(noteInfo?.accidental === item.acc, !hasSelection)}
-              onClick={() => onSelectAccidental(item.acc)}
+              disabled={lockedByPlayback}
+              aria-label="Toggle augmentation dot"
+              aria-pressed={currentDotted}
+              title="Augmentation Dot (.) — extends duration by 1.5×"
+              data-testid="palette-dot-btn"
+              className={btnClass(currentDotted, lockedByPlayback)}
+              onClick={onToggleDot}
             >
-              <span className="text-sm leading-none">{item.symbol}</span>
+              <span className="font-bold">.</span>
             </button>
-          ))}
-        </div>
-      </div>
-
-      {/* Row 2: Ties/Slurs, Articulations, Tuplet/Stem/Voice, Pitch & Measures, Undo/Redo & Shortcuts */}
-      <div className="flex flex-wrap items-center justify-between gap-2 pt-1.5 border-t border-amber-300/60 dark:border-[#27273A]">
-        <div className="flex flex-wrap items-center gap-2">
-          <div className="flex items-center gap-1" role="group" aria-label="Ties and slurs">
             <button
               type="button"
-              disabled={!hasSelection}
+              disabled={lockedByPlayback || (!hasSelection && !noteInputMode)}
+              aria-label="Convert note to rest"
+              title="Rest mode in Note Input, or convert note to rest (0)"
+              data-testid="palette-rest-btn"
+              className={btnClass(
+                Boolean(noteInfo?.isRest || ((!hasSelection || noteInfo?.isRest) && restInputMode)),
+                lockedByPlayback || (!hasSelection && !noteInputMode),
+              )}
+              onClick={onToggleRest}
+            >
+              <span>Rest</span>
+              <kbd className="rounded bg-black/10 px-1 text-[9px]">0</kbd>
+            </button>
+          </div>
+
+          <div className={groupSep} role="group" aria-label="Accidentals">
+            {ACCIDENTAL_ITEMS.map((item) => (
+              <button
+                key={item.acc}
+                type="button"
+                disabled={lockedByPlayback || !hasSelection}
+                aria-label={item.label}
+                aria-pressed={noteInfo?.accidental === item.acc}
+                title={item.label}
+                className={btnClass(noteInfo?.accidental === item.acc, lockedByPlayback || !hasSelection)}
+                onClick={() => onSelectAccidental(item.acc)}
+              >
+                <span className="text-[13px] leading-none">{item.symbol}</span>
+              </button>
+            ))}
+          </div>
+
+          <div className={groupSep} role="group" aria-label="Ties and slurs">
+            <button
+              type="button"
+              disabled={lockedByPlayback || !hasSelection}
               aria-label="Toggle tie"
               aria-pressed={Boolean(noteInfo?.hasTieStart)}
               title="Tie consecutive identical pitch (T)"
               data-testid="palette-tie-btn"
-              className={btnClass(Boolean(noteInfo?.hasTieStart), !hasSelection)}
+              className={btnClass(Boolean(noteInfo?.hasTieStart), lockedByPlayback || !hasSelection)}
               onClick={onToggleTie}
             >
-              <span>⌒ Tie</span>
-              <kbd className="rounded bg-black/10 px-1 text-[10px]">T</kbd>
+              <span>⌒</span>
+              <kbd className="rounded bg-black/10 px-1 text-[9px]">T</kbd>
             </button>
             <button
               type="button"
-              disabled={!hasSelection}
+              disabled={lockedByPlayback || !hasSelection}
               aria-label="Toggle slur"
               aria-pressed={Boolean(noteInfo?.hasSlurStart)}
-              title="Slur phrase phrasing toggle (S)"
+              title="Slur phrasing toggle (S)"
               data-testid="palette-slur-btn"
-              className={btnClass(Boolean(noteInfo?.hasSlurStart), !hasSelection)}
+              className={btnClass(Boolean(noteInfo?.hasSlurStart), lockedByPlayback || !hasSelection)}
               onClick={onToggleSlur}
             >
-              <span>⌢ Slur</span>
-              <kbd className="rounded bg-black/10 px-1 text-[10px]">S</kbd>
+              <span>⌢</span>
+              <kbd className="rounded bg-black/10 px-1 text-[9px]">S</kbd>
             </button>
           </div>
 
-          <div className={groupSep} role="group" aria-label="Articulations">
-            <span className="text-[10px] uppercase tracking-wider text-stone-500 dark:text-[#A1A1AA] mr-0.5">
-              Artic:
-            </span>
+          <div className={groupSep} role="group" aria-label="Tuplet and articulations">
+            <button
+              type="button"
+              disabled={lockedByPlayback || !hasSelection}
+              aria-label="Toggle triplet"
+              aria-pressed={Boolean(noteInfo?.isTriplet)}
+              title="Triplet 3:2 (Ctrl+3)"
+              data-testid="palette-triplet-btn"
+              className={btnClass(Boolean(noteInfo?.isTriplet), lockedByPlayback || !hasSelection)}
+              onClick={onToggleTriplet}
+            >
+              3:2
+            </button>
             {ARTICULATION_ITEMS.map((item) => {
               const active = Boolean(noteInfo?.articulations.includes(item.id));
               return (
                 <button
                   key={item.id}
                   type="button"
-                  disabled={!hasSelection}
+                  disabled={lockedByPlayback || !hasSelection}
                   aria-label={item.label}
                   aria-pressed={active}
                   title={item.title}
                   data-testid={`palette-art-${item.id}`}
-                  className={btnClass(active, !hasSelection)}
+                  className={btnClass(active, lockedByPlayback || !hasSelection)}
                   onClick={() => onToggleArticulation(item.id)}
                 >
                   <span className="font-bold">{item.symbol}</span>
@@ -418,223 +388,206 @@ export function NotationCommandPalette({
             })}
           </div>
 
-          <div className={groupSep} role="group" aria-label="Tuplet stem and voices">
+          <div className={groupSep} role="group" aria-label="Stem and voices">
             <button
               type="button"
-              disabled={!hasSelection}
-              aria-label="Toggle triplet"
-              aria-pressed={Boolean(noteInfo?.isTriplet)}
-              title="Triplet 3:2 (Ctrl+3)"
-              data-testid="palette-triplet-btn"
-              className={btnClass(Boolean(noteInfo?.isTriplet), !hasSelection)}
-              onClick={onToggleTriplet}
-            >
-              3:2 Triplet
-            </button>
-            <button
-              type="button"
-              disabled={!hasSelection}
+              disabled={lockedByPlayback || !hasSelection}
               aria-label="Flip stem"
               aria-pressed={noteInfo?.stem === "up"}
               title="Flip Stem Direction (X)"
               data-testid="palette-flip-stem-btn"
-              className={btnClass(false, !hasSelection)}
+              className={btnClass(false, lockedByPlayback || !hasSelection)}
               onClick={onFlipStem}
             >
               <FlipVertical2 className="h-3 w-3" />
-              <span>Stem</span>
-              <kbd className="rounded bg-black/10 px-1 text-[10px]">X</kbd>
+              <kbd className="rounded bg-black/10 px-1 text-[9px]">X</kbd>
             </button>
             <button
               type="button"
+              disabled={lockedByPlayback}
               aria-label="Voice 1"
               aria-pressed={currentVoice === "1"}
               title="Assign / edit Voice 1"
               data-testid="palette-voice-1-btn"
-              className={btnClass(currentVoice === "1", false)}
+              className={btnClass(currentVoice === "1", lockedByPlayback)}
               onClick={() => onSelectVoice("1")}
             >
               V1
             </button>
             <button
               type="button"
+              disabled={lockedByPlayback}
               aria-label="Voice 2"
               aria-pressed={currentVoice === "2"}
               title="Assign / edit Voice 2"
               data-testid="palette-voice-2-btn"
-              className={btnClass(currentVoice === "2", false)}
+              className={btnClass(currentVoice === "2", lockedByPlayback)}
               onClick={() => onSelectVoice("2")}
             >
               V2
             </button>
           </div>
-
-          <div className={groupSep} role="group" aria-label="Pitch and measures">
-            <button
-              type="button"
-              disabled={!hasSelection}
-              aria-label="Pitch up"
-              title="Transpose up 1 semitone (ArrowUp)"
-              className={btnClass(false, !hasSelection)}
-              onClick={() => onTranspose(1)}
-            >
-              <ArrowUp className="h-3 w-3" />
-            </button>
-            <button
-              type="button"
-              disabled={!hasSelection}
-              aria-label="Pitch down"
-              title="Transpose down 1 semitone (ArrowDown)"
-              className={btnClass(false, !hasSelection)}
-              onClick={() => onTranspose(-1)}
-            >
-              <ArrowDown className="h-3 w-3" />
-            </button>
-            <button
-              type="button"
-              disabled={!hasSelection}
-              aria-label="Octave up"
-              title="Transpose up 1 octave (Ctrl/Cmd+ArrowUp or Shift+ArrowUp)"
-              className={btnClass(false, !hasSelection)}
-              onClick={() => onTranspose(12)}
-            >
-              +8va
-            </button>
-            <button
-              type="button"
-              disabled={!hasSelection}
-              aria-label="Octave down"
-              title="Transpose down 1 octave (Ctrl/Cmd+ArrowDown or Shift+ArrowDown)"
-              className={btnClass(false, !hasSelection)}
-              onClick={() => onTranspose(-12)}
-            >
-              -8va
-            </button>
-            <button
-              type="button"
-              aria-label="Add measure"
-              title="Insert empty measure"
-              className={btnClass(false, false)}
-              onClick={onAddMeasure}
-            >
-              <Plus className="h-3 w-3" /> Bar
-            </button>
-            <button
-              type="button"
-              disabled={!hasSelection && selectedMeasureNumber === null}
-              aria-label="Delete measure"
-              title="Delete selected measure (Delete / Backspace)"
-              className={`inline-flex items-center justify-center gap-1 h-7 rounded-md border px-2 text-xs transition-colors focus:outline-none focus:ring-2 focus:ring-red-500/40 ${
-                !hasSelection && selectedMeasureNumber === null
-                  ? "bg-stone-100 text-stone-400 border-stone-200 cursor-not-allowed dark:bg-white/5 dark:text-slate-600 dark:border-white/10"
-                  : "bg-white hover:bg-red-50 text-red-800 border-red-300 font-medium dark:bg-red-500/15 dark:hover:bg-red-500/25 dark:text-red-300 dark:border-red-500/35"
-              }`}
-              onClick={onDeleteMeasure}
-            >
-              <Trash2 className="h-3 w-3" /> Bar
-            </button>
-            {onApplyMeasureMeter && (
-              <MeasureMeterControl
-                measureInfo={activeMeasureInfo}
-                popoverResetTick={popoverResetTick}
-                pendingOverflow={pendingOverflow}
-                onDismissOverflow={onDismissOverflow}
-                onApply={onApplyMeasureMeter}
-              />
-            )}
-            {onToggleRepeatBarline && onSetRepeatCount && onSetVoltaEnding && onToggleNavigationMarker && (
-              <RepeatPaletteControl
-                measureInfo={activeMeasureInfo}
-                popoverResetTick={popoverResetTick}
-                onToggleRepeatBarline={onToggleRepeatBarline}
-                onSetRepeatCount={onSetRepeatCount}
-                onSetVoltaEnding={onSetVoltaEnding}
-                onToggleNavigationMarker={onToggleNavigationMarker}
-              />
-            )}
-          </div>
-
-          {(onOpenChordEditor || onOpenLyricEditor) && (
-            <div className={groupSep} role="group" aria-label="Chord symbols and lyrics">
-              {onOpenChordEditor && (
-                <button
-                  type="button"
-                  data-testid="palette-chord-btn"
-                  aria-label="Chord (Ctrl+K)"
-                  aria-pressed={isChordEditorOpen}
-                  title="Add or edit chord symbol (Ctrl+K / Cmd+K)"
-                  onClick={onOpenChordEditor}
-                  className={btnClass(isChordEditorOpen, false)}
-                >
-                  <Music2 className="h-3 w-3" />
-                  <span>Chord</span>
-                  <kbd className="rounded bg-black/10 px-1 text-[10px]">Ctrl+K</kbd>
-                </button>
-              )}
-              {onOpenLyricEditor && (
-                <button
-                  type="button"
-                  data-testid="palette-lyrics-btn"
-                  aria-label="Lyrics (Ctrl+L)"
-                  aria-pressed={isLyricEditorOpen}
-                  title="Add or edit inline lyrics (Ctrl+L / Cmd+L)"
-                  onClick={onOpenLyricEditor}
-                  className={btnClass(isLyricEditorOpen, false)}
-                >
-                  <MessageSquareText className="h-3 w-3" />
-                  <span>Lyrics</span>
-                  <kbd className="rounded bg-black/10 px-1 text-[10px]">Ctrl+L</kbd>
-                </button>
-              )}
-            </div>
-          )}
         </div>
 
-        {!hideInlineMetaControls && (
-          <div className="flex items-center gap-2 ml-auto">
-            <span
-              data-testid="notation-edit-readout"
-              title={selectionText}
-              className="font-mono text-[11px] text-amber-950 font-medium dark:text-amber-200 max-w-[260px] truncate whitespace-nowrap"
-            >
-              {selectionText}
-            </span>
-            {onUndo && (
-              <button
-                type="button"
-                disabled={!canUndo}
-                aria-label="Undo notation edit"
-                title="Undo (Ctrl+Z)"
-                className={btnClass(false, !canUndo)}
-                onClick={onUndo}
-              >
-                <Undo2 className="h-3 w-3" />
-              </button>
-            )}
-            {onRedo && (
-              <button
-                type="button"
-                disabled={!canRedo}
-                aria-label="Redo notation edit"
-                title="Redo (Ctrl+Y / Ctrl+Shift+Z)"
-                className={btnClass(false, !canRedo)}
-                onClick={onRedo}
-              >
-                <Redo2 className="h-3 w-3" />
-              </button>
-            )}
+        {/* Right: Transport & Tempo Cluster */}
+        <div
+          data-testid="notation-midi-bar"
+          className="flex flex-nowrap items-center gap-1.5 border-l border-amber-300/70 pl-2 shrink-0 dark:border-[#27273A]"
+        >
+          {onTogglePlay && (
             <button
               type="button"
-              aria-label="Toggle keyboard shortcut reference"
-              aria-expanded={showShortcuts}
-              onClick={() => setShowShortcuts((v) => !v)}
-              className={btnClass(showShortcuts, false)}
+              data-testid="toolbar-play-btn"
+              aria-label={isPlaying ? "Pause playback" : "Play score"}
+              title={isPlaying ? "Pause (Space)" : "Play (Space)"}
+              onClick={onTogglePlay}
+              className={`inline-flex h-7 items-center gap-1 rounded border px-2 text-[11px] font-semibold transition-colors ${
+                isPlaying
+                  ? "border-violet-600 bg-violet-600 text-white hover:bg-violet-700"
+                  : "border-emerald-500/60 bg-emerald-50 text-emerald-900 hover:bg-emerald-100 dark:border-emerald-500/40 dark:bg-emerald-500/15 dark:text-emerald-200 dark:hover:bg-emerald-500/25"
+              }`}
             >
-              <HelpCircle className="h-3 w-3" />
+              {isPlaying ? <Pause className="h-3 w-3" /> : <Play className="h-3 w-3" />}
+              <span className="hidden xl:inline">{isPlaying ? "Pause" : "Play"}</span>
             </button>
-          </div>
-        )}
+          )}
+
+          {onStopPlay && (
+            <button
+              type="button"
+              data-testid="toolbar-stop-btn"
+              aria-label="Stop playback"
+              title="Stop playback and rewind"
+              onClick={onStopPlay}
+              className="inline-flex h-7 w-7 items-center justify-center rounded border border-stone-300 bg-white text-stone-700 hover:bg-stone-100 dark:border-[#27273A] dark:bg-[#11111B] dark:text-[#C4C4D4] dark:hover:bg-white/10"
+            >
+              <Square className="h-3 w-3" />
+            </button>
+          )}
+
+          {midiController && (
+            <>
+              <label className="inline-flex items-center gap-1 text-[11px] text-stone-700 whitespace-nowrap dark:text-[#A1A1AA]">
+                <span>BPM</span>
+                <input
+                  type="number"
+                  data-testid="notation-bpm-input"
+                  aria-label="Notation tempo BPM"
+                  min={MIN_TEMPO_BPM}
+                  max={MAX_TEMPO_BPM}
+                  value={midiController.bpmDraft}
+                  onChange={(e) => midiController.setBpmDraft(e.target.value)}
+                  onBlur={midiController.commitBpmDraft}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") {
+                      e.preventDefault();
+                      midiController.commitBpmDraft();
+                    } else if (e.key === "Escape") {
+                      e.preventDefault();
+                      midiController.setBpmDraft(String(clampTempoBpm(midiController.tempoBpm)));
+                    } else if (e.key === "ArrowUp") {
+                      e.preventDefault();
+                      midiController.stepBpmDraft(e.shiftKey ? 5 : 1);
+                    } else if (e.key === "ArrowDown") {
+                      e.preventDefault();
+                      midiController.stepBpmDraft(e.shiftKey ? -5 : -1);
+                    }
+                  }}
+                  onWheel={(e) => {
+                    if (document.activeElement === e.currentTarget) {
+                      e.preventDefault();
+                      midiController.stepBpmDraft(e.deltaY < 0 ? 1 : -1);
+                    }
+                  }}
+                  className="h-7 w-13 rounded border border-stone-300 bg-white px-1 text-[11px] text-stone-900 dark:border-[#27273A] dark:bg-[#11111B] dark:text-[#F5F3FF]"
+                />
+              </label>
+
+              <button
+                type="button"
+                data-testid="notation-tap-tempo-btn"
+                aria-label="Tap tempo"
+                title="Tap repeatedly to set tempo (20–300 BPM)"
+                onClick={midiController.handleTapTempo}
+                className={btnClass(false, false)}
+              >
+                Tap
+              </button>
+
+              {midiController.hasMetronomeControls && midiController.metronomeSettings && (
+                <button
+                  type="button"
+                  aria-label="Metronome"
+                  aria-pressed={midiController.metronomeSettings.enabled}
+                  title="Toggle Metronome"
+                  onClick={midiController.toggleStandaloneMetronome}
+                  className={`inline-flex h-7 items-center gap-1 rounded border px-1.5 text-[11px] font-medium whitespace-nowrap ${
+                    midiController.metronomeSettings.enabled
+                      ? "border-amber-400 bg-amber-100 text-amber-950 dark:border-amber-500/40 dark:bg-amber-500/20 dark:text-amber-200"
+                      : "border-stone-300 bg-white text-stone-700 hover:bg-stone-100 dark:border-[#27273A] dark:bg-[#11111B] dark:text-[#A1A1AA]"
+                  }`}
+                >
+                  <Radio className="h-3 w-3" />
+                  <span className="hidden xl:inline">Metronome</span>
+                </button>
+              )}
+            </>
+          )}
+
+          {onUndo && (
+            <button
+              type="button"
+              disabled={!canUndo}
+              aria-label="Undo notation edit"
+              title="Undo (Ctrl+Z)"
+              className={btnClass(false, !canUndo)}
+              onClick={onUndo}
+            >
+              <Undo2 className="h-3 w-3" />
+            </button>
+          )}
+
+          {onRedo && (
+            <button
+              type="button"
+              disabled={!canRedo}
+              aria-label="Redo notation edit"
+              title="Redo (Ctrl+Y / Ctrl+Shift+Z)"
+              className={btnClass(false, !canRedo)}
+              onClick={onRedo}
+            >
+              <Redo2 className="h-3 w-3" />
+            </button>
+          )}
+
+          {!hideInlineMetaControls && (
+            <>
+              <span
+                data-testid="notation-edit-readout"
+                title={selectionText}
+                className="font-mono text-[11px] text-amber-950 font-medium dark:text-amber-200 max-w-[180px] truncate whitespace-nowrap"
+              >
+                {selectionText}
+              </span>
+              <button
+                type="button"
+                aria-label="Toggle keyboard shortcut reference"
+                aria-expanded={showShortcuts}
+                onClick={() => setShowShortcuts((v) => !v)}
+                className={btnClass(showShortcuts, false)}
+              >
+                <HelpCircle className="h-3 w-3" />
+              </button>
+            </>
+          )}
+        </div>
       </div>
+
+      {isPlaying && (
+        <div className="text-[11px] text-amber-950 font-medium dark:text-amber-300">
+          Pause playback before editing notation.
+        </div>
+      )}
 
       {statusMessage && (
         <div

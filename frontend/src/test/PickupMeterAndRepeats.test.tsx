@@ -477,9 +477,10 @@ describe("Pickup Measure, Per-Measure Meter, Repeats, Volta Endings, and Playbac
       expect(pickupSelect.value).toBe("2");
     });
 
-    // 2. Select notehead in Measure 1 & open Measure Beats / Meter popover + Repeats popover
+    // 2. Select notehead in Measure 1 & open Measure Beats / Meter popover + Repeats popover (in Palettes tab)
     const noteEl = await screen.findByTestId("mock-notehead-m1");
     fireEvent.click(noteEl);
+    fireEvent.click(screen.getByTestId("inspector-tab-palettes"));
     const meterBtn = await screen.findByTestId("palette-measure-meter-btn");
     fireEvent.click(meterBtn);
     expect(await screen.findByTestId("measure-meter-popover")).toBeTruthy();
@@ -502,12 +503,15 @@ describe("Pickup Measure, Per-Measure Meter, Repeats, Volta Endings, and Playbac
       expect(screen.queryByTestId("repeat-palette-popover")).toBeNull();
     });
     window.dispatchEvent(new KeyboardEvent("keydown", { key: "z", ctrlKey: true, cancelable: true }));
+    fireEvent.click(screen.getByTestId("inspector-tab-setup"));
     await waitFor(() => {
-      expect(pickupSelect.value).toBe("none");
+      const selectAfterUndo = screen.getByLabelText("Playground pickup measure") as HTMLSelectElement;
+      expect(selectAfterUndo.value).toBe("none");
     });
     window.dispatchEvent(new KeyboardEvent("keydown", { key: "y", ctrlKey: true, cancelable: true }));
     await waitFor(() => {
-      expect(pickupSelect.value).toBe("2");
+      const selectAfterRedo = screen.getByLabelText("Playground pickup measure") as HTMLSelectElement;
+      expect(selectAfterRedo.value).toBe("2");
     });
 
     // Trigger manual save button to verify persisted score_json.analysis.structure + musicxml
