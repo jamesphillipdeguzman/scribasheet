@@ -103,6 +103,7 @@ interface NotationCommandPaletteProps {
   onAddMeasure: () => void;
   onDeleteMeasure: () => void;
   activeMeasureInfo?: MeasureStructureInfo | null;
+  popoverResetTick?: number;
   pendingOverflow?: PendingOverflowWarning | null;
   onDismissOverflow?: () => void;
   onApplyMeasureMeter?: (payload: MeasureMeterChangePayload) => void;
@@ -219,6 +220,7 @@ export function NotationCommandPalette({
   onAddMeasure,
   onDeleteMeasure,
   activeMeasureInfo = null,
+  popoverResetTick = 0,
   pendingOverflow = null,
   onDismissOverflow,
   onApplyMeasureMeter,
@@ -534,6 +536,7 @@ export function NotationCommandPalette({
             {onApplyMeasureMeter && (
               <MeasureMeterControl
                 measureInfo={activeMeasureInfo}
+                popoverResetTick={popoverResetTick}
                 pendingOverflow={pendingOverflow}
                 onDismissOverflow={onDismissOverflow}
                 onApply={onApplyMeasureMeter}
@@ -542,6 +545,7 @@ export function NotationCommandPalette({
             {onToggleRepeatBarline && onSetRepeatCount && onSetVoltaEnding && onToggleNavigationMarker && (
               <RepeatPaletteControl
                 measureInfo={activeMeasureInfo}
+                popoverResetTick={popoverResetTick}
                 onToggleRepeatBarline={onToggleRepeatBarline}
                 onSetRepeatCount={onSetRepeatCount}
                 onSetVoltaEnding={onSetVoltaEnding}

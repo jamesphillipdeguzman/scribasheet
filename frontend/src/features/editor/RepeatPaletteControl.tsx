@@ -5,6 +5,7 @@ import type { MeasureStructureInfo, NavigationMarkerType } from "@/features/edit
 interface RepeatPaletteControlProps {
   measureInfo: MeasureStructureInfo | null;
   disabled?: boolean;
+  popoverResetTick?: number;
   onToggleRepeatBarline: (measureNumber: number, kind: "forward" | "backward" | "both", repeatCount: number) => void;
   onSetRepeatCount: (measureNumber: number, repeatCount: number) => void;
   onSetVoltaEnding: (measureNumber: number, action: "start_1" | "start_2" | "end_ending" | "clear_ending") => void;
@@ -25,6 +26,7 @@ const NAV_ITEMS: Array<{ marker: NavigationMarkerType; label: string; shortLabel
 export function RepeatPaletteControl({
   measureInfo,
   disabled = false,
+  popoverResetTick = 0,
   onToggleRepeatBarline,
   onSetRepeatCount,
   onSetVoltaEnding,
@@ -32,6 +34,12 @@ export function RepeatPaletteControl({
 }: RepeatPaletteControlProps) {
   const [open, setOpen] = useState(false);
   const [repeatCount, setRepeatCount] = useState(2);
+
+  useEffect(() => {
+    if (popoverResetTick > 0) {
+      setOpen(false);
+    }
+  }, [popoverResetTick]);
 
   useEffect(() => {
     if (measureInfo?.repeatCount) {

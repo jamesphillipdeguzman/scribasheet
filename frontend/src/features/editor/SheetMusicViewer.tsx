@@ -50,6 +50,7 @@ import {
 import {
   addChordToneToXmlNote,
   addMeasureToAllParts,
+  clampMeasureNumberToXml,
   computeDiatonicDragPitch,
   convertXmlNoteToRest,
   deleteMeasureFromAllParts,
@@ -59,11 +60,13 @@ import {
   extractTempoMarkingsFromXml,
   flipXmlNoteStem,
   formatPitchLabel,
+  getMusicXmlMeasureNumbers,
   getXmlNoteInfo,
   insertLetterNoteIntoXml,
   type NoteLetter,
   type PlaygroundClefMode,
   resolveLetterNotePitch,
+  revalidateSelectionForXml,
   setMeasureBeatsOrMeter,
   setMeasureRepeatCount,
   setMeasureVoltaEnding,
@@ -173,6 +176,7 @@ interface SheetMusicViewerProps {
   canRedo?: boolean;
   onUndo?: () => void;
   onRedo?: () => void;
+  historyActionTick?: number;
   playbackRate?: number;
   tracks?: ScoreTrack[];
   satbSoloVoice?: string | null;
@@ -261,6 +265,7 @@ export const SheetMusicViewer = memo(function SheetMusicViewer({
   canRedo = false,
   onUndo,
   onRedo,
+  historyActionTick = 0,
   playbackRate = 1.0,
   tracks = EMPTY_TRACKS,
   satbSoloVoice = null,
@@ -408,6 +413,7 @@ export const SheetMusicViewer = memo(function SheetMusicViewer({
   const selectedMeasureNumberRef = useRef<number | null>(null);
   selectedMeasureNumberRef.current = selectedMeasureNumber;
   const [selectedMeasureRect, setSelectedMeasureRect] = useState<MeasureBoundingRect | null>(null);
+  const [popoverResetTick, setPopoverResetTick] = useState(0);
   const [pendingOverflow, setPendingOverflow] = useState<PendingOverflowWarning | null>(null);
   const [activeLyricVerse, setActiveLyricVerse] = useState<LyricVerseNumber>(1);
   const [inlineTempoSession, setInlineTempoSession] = useState<{
@@ -475,28 +481,108 @@ export const SheetMusicViewer = memo(function SheetMusicViewer({
     }
   }, [defaultEditMode, isMidiPlayground]);
 
+  const [renderError, setRenderError] = useState<string | null>(null);
+  const [isRendering, setIsRendering] = useState(false);
+  const [resolvedXml, setResolvedXml] = useState<string | null>(null);
+  const resolvedXmlRef = useRef<string | null>(resolvedXml);
+  resolvedXmlRef.current = resolvedXml;
+  const committedPropXmlRef = useRef<string | null>(musicxml);
+  const [payloadStatus, setPayloadStatus] = useState<"empty" | "loading" | "ready" | "error">("empty");
+
+  const effectiveShowChords = onToggleChordSymbols ? showChordSymbols : localShowChords;
+  const authoritativeXml = useMemo(() => {
+    const hasLocalPendingEdit =
+      lastEditedXmlRef.current !== null &&
+      (musicxml === lastEditedXmlRef.current || musicxml === committedPropXmlRef.current);
+    if (hasLocalPendingEdit) {
+      return resolvedXml ?? lastEditedXmlRef.current;
+    }
+    if (musicxml && musicxml.trim().startsWith("<")) {
+      const normalized = normalizeScorePayload(musicxml, effectiveShowChords, { scoreTitle });
+      if (normalized.kind === "xml") {
+        return effectiveShowChords
+          ? injectChordsIntoMusicXml(normalized.xml, chords, notes, tempoBpm, {
+              skipAutoInfer: skipAutoChordInfer,
+            })
+          : normalized.xml;
+      }
+    }
+    return resolvedXml;
+  }, [
+    musicxml,
+    resolvedXml,
+    effectiveShowChords,
+    scoreTitle,
+    chords,
+    notes,
+    tempoBpm,
+    skipAutoChordInfer,
+  ]);
+  const authoritativeXmlRef = useRef<string | null>(authoritativeXml);
+  authoritativeXmlRef.current = authoritativeXml;
+
   useEffect(() => {
+    const prevCommittedProp = committedPropXmlRef.current;
+    committedPropXmlRef.current = musicxml;
     if (musicxml && lastEditedXmlRef.current && musicxml === lastEditedXmlRef.current) {
       return;
     }
+    if (prevCommittedProp === musicxml && lastEditedXmlRef.current !== null) {
+      return;
+    }
     lastEditedXmlRef.current = null;
-    clearSelectedHighlight();
-    setSelectedTarget(null);
-    setSelectedMeasureNumber(null);
-    setSelectedMeasureRect(null);
     setInlineChordSession(null);
     setInlineLyricSession(null);
     setInlineTempoSession(null);
     setPaletteStatusMsg(null);
+    setPopoverResetTick((n) => n + 1);
+
+    const validationXml =
+      authoritativeXmlRef.current ??
+      (musicxml && musicxml.trim().startsWith("<") ? musicxml : resolvedXmlRef.current);
+    if (!musicxml || !musicxml.trim() || !validationXml) {
+      clearSelectedHighlight();
+      selectedTargetRef.current = null;
+      selectedMeasureNumberRef.current = null;
+      setSelectedTarget(null);
+      setSelectedMeasureNumber(null);
+      setSelectedMeasureRect(null);
+      return;
+    }
+
+    const revalidated = revalidateSelectionForXml(
+      validationXml,
+      selectedTargetRef.current,
+      selectedMeasureNumberRef.current,
+    );
+    if (revalidated.target) {
+      selectedTargetRef.current = revalidated.target;
+      selectedMeasureNumberRef.current = null;
+      setSelectedTarget(revalidated.target);
+      setSelectedMeasureNumber(null);
+      setSelectedMeasureRect(null);
+    } else if (revalidated.measureNumber !== null) {
+      clearSelectedHighlight();
+      selectedTargetRef.current = null;
+      selectedMeasureNumberRef.current = revalidated.measureNumber;
+      setSelectedTarget(null);
+      setSelectedMeasureNumber(revalidated.measureNumber);
+      setSelectedMeasureRect(
+        measureRectsRef.current.find((r) => r.measureNumber === revalidated.measureNumber) ?? null,
+      );
+    } else {
+      clearSelectedHighlight();
+      selectedTargetRef.current = null;
+      selectedMeasureNumberRef.current = null;
+      setSelectedTarget(null);
+      setSelectedMeasureNumber(null);
+      setSelectedMeasureRect(null);
+    }
   }, [musicxml]);
-  const [renderError, setRenderError] = useState<string | null>(null);
-  const [isRendering, setIsRendering] = useState(false);
-  const [resolvedXml, setResolvedXml] = useState<string | null>(null);
-  const [payloadStatus, setPayloadStatus] = useState<"empty" | "loading" | "ready" | "error">("empty");
 
   useEffect(() => {
     if (!onSelectionStatusChange) return;
-    const xmlForInfo = resolvedXml ?? musicxml ?? "";
+    const xmlForInfo = authoritativeXml ?? resolvedXml ?? musicxml ?? "";
     const noteInfo = selectedTarget && xmlForInfo ? getXmlNoteInfo(xmlForInfo, selectedTarget) : null;
     const text = formatNotationSelectionReadout({
       selectedTarget,
@@ -510,6 +596,7 @@ export const SheetMusicViewer = memo(function SheetMusicViewer({
     onSelectionStatusChange,
     selectedTarget,
     selectedMeasureNumber,
+    authoritativeXml,
     resolvedXml,
     musicxml,
     activeDuration,
@@ -556,7 +643,6 @@ export const SheetMusicViewer = memo(function SheetMusicViewer({
     systemIndex: 0,
   });
 
-  const effectiveShowChords = onToggleChordSymbols ? showChordSymbols : localShowChords;
   const handleToggleChords = () => {
     const next = !effectiveShowChords;
     if (onToggleChordSymbols) {
@@ -567,8 +653,8 @@ export const SheetMusicViewer = memo(function SheetMusicViewer({
   };
 
   const timeline = useMemo(
-    () => buildMusicXmlTimeline(resolvedXml ?? musicxml, tempoBpm),
-    [resolvedXml, musicxml, tempoBpm],
+    () => buildMusicXmlTimeline(authoritativeXml ?? resolvedXml ?? musicxml, tempoBpm),
+    [authoritativeXml, resolvedXml, musicxml, tempoBpm],
   );
 
   const clearNoteheadHighlights = () => {
@@ -2012,6 +2098,7 @@ export const SheetMusicViewer = memo(function SheetMusicViewer({
         };
       }
       if (nextTarget !== undefined) {
+        selectedTargetRef.current = nextTarget;
         setSelectedTarget(nextTarget);
       }
       setPaletteStatusMsg(statusMsg ?? null);
@@ -2023,14 +2110,66 @@ export const SheetMusicViewer = memo(function SheetMusicViewer({
   );
 
   const restoreScoreContainerFocus = useCallback(() => {
-    window.requestAnimationFrame(() => {
+    const focusWorkspace = () => {
       const activeEl = document.activeElement as HTMLElement | null;
-      if (activeEl?.closest?.('[data-inline-score-editor="true"]')) {
+      const tag = activeEl?.tagName;
+      if (
+        tag === "INPUT" ||
+        tag === "TEXTAREA" ||
+        tag === "SELECT" ||
+        activeEl?.isContentEditable ||
+        activeEl?.closest?.('[data-inline-score-editor="true"], [role="dialog"]') ||
+        document.querySelector('[role="dialog"][aria-modal="true"]')
+      ) {
         return;
       }
       scrollContainerRef.current?.focus?.({ preventScroll: true });
-    });
+    };
+    focusWorkspace();
+    window.requestAnimationFrame(focusWorkspace);
   }, []);
+
+  const prevHistoryTickRef = useRef(historyActionTick);
+  useEffect(() => {
+    if (historyActionTick === prevHistoryTickRef.current) return;
+    prevHistoryTickRef.current = historyActionTick;
+    setPopoverResetTick((n) => n + 1);
+    if (isActiveTab) {
+      restoreScoreContainerFocus();
+    }
+  }, [historyActionTick, isActiveTab, restoreScoreContainerFocus]);
+
+  const commitMeasureDeleteOrClear = useCallback(
+    (targetMeasure: number): boolean => {
+      const currentXml = authoritativeXmlRef.current ?? resolvedXmlRef.current ?? musicxml;
+      if (!currentXml || !onMusicXmlChange) return false;
+      const prevCount = getMusicXmlMeasureNumbers(currentXml).length;
+      const nextXml = deleteMeasureFromAllParts(currentXml, targetMeasure);
+      if (!nextXml) return false;
+      const nextMeasure = clampMeasureNumberToXml(nextXml, targetMeasure);
+      clearSelectedHighlight();
+      selectedTargetRef.current = null;
+      selectedMeasureNumberRef.current = nextMeasure;
+      setSelectedMeasureNumber(nextMeasure);
+      setSelectedMeasureRect(
+        nextMeasure !== null
+          ? measureRectsRef.current.find((r) => r.measureNumber === nextMeasure) ?? null
+          : null,
+      );
+      const meta = {
+        chordsModified: /<harmony\b/i.test(currentXml),
+        lyricsModified: /<lyric\b/i.test(currentXml),
+      };
+      applyXmlEdit(
+        nextXml,
+        null,
+        prevCount <= 1 ? `Cleared Measure ${targetMeasure}` : `Deleted Measure ${targetMeasure}`,
+        meta,
+      );
+      return true;
+    },
+    [applyXmlEdit, musicxml, onMusicXmlChange],
+  );
 
   const computeInlineAnchor = useCallback(
     (
@@ -2489,7 +2628,7 @@ export const SheetMusicViewer = memo(function SheetMusicViewer({
 
   // Focus-scoped MuseScore keyboard shortcuts when Edit Notation is active (plus Ctrl/Cmd+K and Ctrl/Cmd+L)
   useEffect(() => {
-    const activeXmlForShortcuts = resolvedXml ?? musicxml;
+    const activeXmlForShortcuts = authoritativeXml ?? resolvedXml ?? musicxml;
     if (!activeXmlForShortcuts || !isActiveTab) return;
     const shortcutDurMap: Record<string, EditableNoteType> = {
       "1": "64th",
@@ -2549,7 +2688,8 @@ export const SheetMusicViewer = memo(function SheetMusicViewer({
         return;
       }
 
-      if (!editMode || !resolvedXml) return;
+      const currentXml = authoritativeXmlRef.current ?? resolvedXmlRef.current;
+      if (!editMode || !currentXml) return;
       // Preserve standard browser & global undo/redo/print/clipboard shortcuts
       if ((e.ctrlKey || e.metaKey) && ["p", "r", "s", "c", "v", "x", "z", "y", "a"].includes(lower)) {
         return;
@@ -2565,7 +2705,7 @@ export const SheetMusicViewer = memo(function SheetMusicViewer({
         if (octaveTarget) {
           e.preventDefault();
           const delta = e.key === "ArrowUp" ? 12 : -12;
-          const res = transposeXmlNote(resolvedXml, octaveTarget, delta);
+          const res = transposeXmlNote(currentXml, octaveTarget, delta);
           if (res) {
             lastEnteredMidiRef.current = res.nextTarget.pitchMidi;
             if (octaveTarget === lastEnteredTargetRef.current) {
@@ -2583,7 +2723,7 @@ export const SheetMusicViewer = memo(function SheetMusicViewer({
         e.preventDefault();
         const actualNotes = Number.parseInt(e.key, 10);
         if (selectedTarget) {
-          const res = toggleXmlNoteTuplet(resolvedXml, selectedTarget, actualNotes, {
+          const res = toggleXmlNoteTuplet(currentXml, selectedTarget, actualNotes, {
             rebalanceMeasure: true,
           });
           if (res) {
@@ -2620,14 +2760,14 @@ export const SheetMusicViewer = memo(function SheetMusicViewer({
                 ? lastEnteredTargetRef.current
                 : null;
           if (chordTarget) {
-            const info = getXmlNoteInfo(resolvedXml, chordTarget);
+            const info = getXmlNoteInfo(currentXml, chordTarget);
             const resolved = resolveLetterNotePitch({
               letter,
               keyFifths: info?.keyFifths ?? keyFifths,
               clef: info?.clef ?? activeClef,
               previousMidi: info?.pitchMidi ?? prevMidi,
             });
-            const chordRes = addChordToneToXmlNote(resolvedXml, chordTarget, {
+            const chordRes = addChordToneToXmlNote(currentXml, chordTarget, {
               step: resolved.step,
               alter: resolved.alter,
               octave: resolved.octave,
@@ -2641,7 +2781,7 @@ export const SheetMusicViewer = memo(function SheetMusicViewer({
           }
         }
 
-        const res = insertLetterNoteIntoXml(resolvedXml, {
+        const res = insertLetterNoteIntoXml(currentXml, {
           letter,
           durationType: activeDuration,
           dotted: activeDotted,
@@ -2679,7 +2819,7 @@ export const SheetMusicViewer = memo(function SheetMusicViewer({
         setAutoDurationEnabled(false);
         setActiveDuration(dur);
         if (selectedTarget) {
-          const res = setXmlNoteDuration(resolvedXml, selectedTarget, dur, {
+          const res = setXmlNoteDuration(currentXml, selectedTarget, dur, {
             rebalanceMeasure: true,
           });
           if (res) {
@@ -2693,11 +2833,11 @@ export const SheetMusicViewer = memo(function SheetMusicViewer({
         e.preventDefault();
         const dir = lower === "w" ? "double" : "halve";
         if (selectedTarget) {
-          const info = getXmlNoteInfo(resolvedXml, selectedTarget);
+          const info = getXmlNoteInfo(currentXml, selectedTarget);
           const curDur = info?.durationType ?? activeDuration;
           const nextDur = stepNoteDurationType(curDur, dir);
           setActiveDuration(nextDur);
-          const res = setXmlNoteDuration(resolvedXml, selectedTarget, nextDur, {
+          const res = setXmlNoteDuration(currentXml, selectedTarget, nextDur, {
             rebalanceMeasure: true,
           });
           if (res) {
@@ -2712,7 +2852,7 @@ export const SheetMusicViewer = memo(function SheetMusicViewer({
       if (e.key === ".") {
         e.preventDefault();
         if (selectedTarget) {
-          const res = toggleXmlNoteDot(resolvedXml, selectedTarget, { rebalanceMeasure: true });
+          const res = toggleXmlNoteDot(currentXml, selectedTarget, { rebalanceMeasure: true });
           if (res) {
             setActiveDotted(res.dotted);
             if (res.changed) applyXmlEdit(res.xml, res.nextTarget);
@@ -2726,9 +2866,9 @@ export const SheetMusicViewer = memo(function SheetMusicViewer({
       if (e.key === "0") {
         e.preventDefault();
         if (selectedTarget) {
-          const info = getXmlNoteInfo(resolvedXml, selectedTarget);
+          const info = getXmlNoteInfo(currentXml, selectedTarget);
           if (info && !info.isRest) {
-            const res = convertXmlNoteToRest(resolvedXml, selectedTarget);
+            const res = convertXmlNoteToRest(currentXml, selectedTarget);
             if (res) applyXmlEdit(res.xml, res.nextTarget);
             return;
           }
@@ -2751,17 +2891,23 @@ export const SheetMusicViewer = memo(function SheetMusicViewer({
         return;
       }
       if (e.key === "Delete" || e.key === "Backspace") {
-        if (selectedTarget) {
+        const curTarget = selectedTargetRef.current;
+        const curMeasure = selectedMeasureNumberRef.current;
+        if (curTarget) {
           e.preventDefault();
-          const res = deleteXmlNote(resolvedXml, selectedTarget);
-          if (res) applyXmlEdit(res.xml, res.nextTarget);
-        } else if (selectedMeasureNumber !== null) {
+          const revalidated = revalidateSelectionForXml(currentXml, curTarget, null);
+          const effectiveTarget = revalidated.target;
+          if (effectiveTarget) {
+            const res = deleteXmlNote(currentXml, effectiveTarget);
+            if (res) applyXmlEdit(res.xml, res.nextTarget);
+          } else if (revalidated.measureNumber !== null) {
+            commitMeasureDeleteOrClear(revalidated.measureNumber);
+          }
+        } else if (curMeasure !== null) {
           e.preventDefault();
-          const nextXml = deleteMeasureFromAllParts(resolvedXml, selectedMeasureNumber);
-          if (nextXml) {
-            setSelectedMeasureNumber(null);
-            setSelectedMeasureRect(null);
-            applyXmlEdit(nextXml, null);
+          const clampedMeasure = clampMeasureNumberToXml(currentXml, curMeasure);
+          if (clampedMeasure !== null) {
+            commitMeasureDeleteOrClear(clampedMeasure);
           }
         }
         return;
@@ -2770,25 +2916,25 @@ export const SheetMusicViewer = memo(function SheetMusicViewer({
 
       if (lower === "t" || e.key === "+") {
         e.preventDefault();
-        const res = toggleXmlNoteTie(resolvedXml, selectedTarget);
+        const res = toggleXmlNoteTie(currentXml, selectedTarget);
         if (res.changed) applyXmlEdit(res.xml, res.nextTarget ?? selectedTarget);
         else if (res.message) setPaletteStatusMsg(res.message);
       } else if (lower === "s") {
         e.preventDefault();
-        const res = toggleXmlNoteSlur(resolvedXml, selectedTarget);
+        const res = toggleXmlNoteSlur(currentXml, selectedTarget);
         if (res.changed) applyXmlEdit(res.xml, selectedTarget);
         else if (res.message) setPaletteStatusMsg(res.message);
       } else if (lower === "x") {
         e.preventDefault();
-        const res = flipXmlNoteStem(resolvedXml, selectedTarget);
+        const res = flipXmlNoteStem(currentXml, selectedTarget);
         if (res) applyXmlEdit(res.xml, selectedTarget);
       } else if (e.key === "ArrowUp") {
         e.preventDefault();
-        const res = transposeXmlNote(resolvedXml, selectedTarget, e.shiftKey ? 12 : 1);
+        const res = transposeXmlNote(currentXml, selectedTarget, e.shiftKey ? 12 : 1);
         if (res) applyXmlEdit(res.xml, res.nextTarget);
       } else if (e.key === "ArrowDown") {
         e.preventDefault();
-        const res = transposeXmlNote(resolvedXml, selectedTarget, e.shiftKey ? -12 : -1);
+        const res = transposeXmlNote(currentXml, selectedTarget, e.shiftKey ? -12 : -1);
         if (res) applyXmlEdit(res.xml, res.nextTarget);
       }
     };
@@ -2798,6 +2944,7 @@ export const SheetMusicViewer = memo(function SheetMusicViewer({
     editMode,
     selectedTarget,
     selectedMeasureNumber,
+    authoritativeXml,
     resolvedXml,
     activeDuration,
     activeDotted,
@@ -2807,6 +2954,7 @@ export const SheetMusicViewer = memo(function SheetMusicViewer({
     clefMode,
     keyFifths,
     applyXmlEdit,
+    commitMeasureDeleteOrClear,
     noteInputMode,
     isActiveTab,
     musicxml,
@@ -3435,7 +3583,7 @@ export const SheetMusicViewer = memo(function SheetMusicViewer({
     );
   }
 
-  const activeXml = resolvedXml ?? musicxml ?? "";
+  const activeXml = authoritativeXml ?? resolvedXml ?? musicxml ?? "";
 
   return (
     <div
@@ -3536,7 +3684,7 @@ export const SheetMusicViewer = memo(function SheetMusicViewer({
               noteCount={
                 notes.length > 0
                   ? notes.length
-                  : (resolvedXml ?? musicxml)?.includes("<pitch>")
+                  : (authoritativeXml ?? resolvedXml ?? musicxml)?.includes("<pitch>")
                     ? 1
                     : 0
               }
@@ -3650,9 +3798,24 @@ export const SheetMusicViewer = memo(function SheetMusicViewer({
               hideInlineMetaControls={externalToolbarControls}
               canUndo={canUndo}
               canRedo={canRedo}
-              onUndo={onUndo}
-              onRedo={onRedo}
+              onUndo={
+                onUndo
+                  ? () => {
+                      onUndo();
+                      restoreScoreContainerFocus();
+                    }
+                  : undefined
+              }
+              onRedo={
+                onRedo
+                  ? () => {
+                      onRedo();
+                      restoreScoreContainerFocus();
+                    }
+                  : undefined
+              }
               activeMeasureInfo={activeMeasureInfo}
+              popoverResetTick={popoverResetTick}
               pendingOverflow={pendingOverflow}
               onDismissOverflow={() => setPendingOverflow(null)}
               onApplyMeasureMeter={applyMeterChange}
@@ -3779,17 +3942,18 @@ export const SheetMusicViewer = memo(function SheetMusicViewer({
               onDeleteMeasure={() => {
                 const targetMeasure = selectedTarget?.measureNumber ?? selectedMeasureNumber;
                 if (targetMeasure === null || targetMeasure === undefined) return;
+                const isSingleMeasure = getMusicXmlMeasureNumbers(activeXml).length <= 1;
+                const promptText = isSingleMeasure
+                  ? `Clear all notes in measure ${targetMeasure} into full-measure rests?`
+                  : `Delete measure ${targetMeasure} across all parts?`;
                 if (
                   typeof window.confirm === "function" &&
-                  !window.confirm(`Delete measure ${targetMeasure} across all parts?`)
+                  !window.confirm(promptText)
                 ) {
                   return;
                 }
-                const nextXml = deleteMeasureFromAllParts(activeXml, targetMeasure);
-                if (nextXml) {
-                  setSelectedMeasureNumber(null);
-                  setSelectedMeasureRect(null);
-                  applyXmlEdit(nextXml, null);
+                if (commitMeasureDeleteOrClear(targetMeasure)) {
+                  restoreScoreContainerFocus();
                 }
               }}
             />

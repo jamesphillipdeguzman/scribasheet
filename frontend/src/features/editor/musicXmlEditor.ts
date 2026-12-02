@@ -3200,6 +3200,212 @@ export function addMeasureToAllParts(xmlStr: string, afterMeasureNumber?: number
   return serializeXmlDoc(doc);
 }
 
+const ATTRIBUTES_CHILD_ORDER = [
+  "footnote",
+  "level",
+  "divisions",
+  "key",
+  "time",
+  "staves",
+  "part-symbol",
+  "instruments",
+  "clef",
+  "staff-details",
+  "transpose",
+  "directive",
+  "measure-style",
+] as const;
+
+function isTempoDirectionElement(el: Element): boolean {
+  if (el.tagName.toLowerCase() !== "direction") return false;
+  if (el.getElementsByTagName("metronome").length > 0) return true;
+  return Array.from(el.getElementsByTagName("sound")).some((s) => s.hasAttribute("tempo"));
+}
+
+function mergeInitialAttributesIntoMeasure(
+  doc: Document,
+  sourceMeasure: Element,
+  targetMeasure: Element,
+): void {
+  const sourceAttrsList = Array.from(sourceMeasure.children).filter(
+    (c) => c.tagName.toLowerCase() === "attributes",
+  );
+  if (sourceAttrsList.length === 0) return;
+
+  let targetAttrs =
+    Array.from(targetMeasure.children).find((c) => c.tagName.toLowerCase() === "attributes") ?? null;
+
+  let startIdx = 0;
+  if (!targetAttrs) {
+    targetAttrs = sourceAttrsList[0].cloneNode(true) as Element;
+    let insertBeforeEl = targetMeasure.firstElementChild;
+    while (insertBeforeEl && insertBeforeEl.tagName.toLowerCase() === "print") {
+      insertBeforeEl = insertBeforeEl.nextElementSibling;
+    }
+    targetMeasure.insertBefore(targetAttrs, insertBeforeEl);
+    startIdx = 1;
+  }
+
+  for (let i = startIdx; i < sourceAttrsList.length; i++) {
+    for (const child of Array.from(sourceAttrsList[i].children)) {
+      const tag = child.tagName.toLowerCase();
+      const existingChildren = Array.from(targetAttrs.children);
+      if (tag === "clef" || tag === "staff-details") {
+        const staffNum = child.getAttribute("number") || "1";
+        const duplicate = existingChildren.some(
+          (t) => t.tagName.toLowerCase() === tag && (t.getAttribute("number") || "1") === staffNum,
+        );
+        if (duplicate) continue;
+      } else {
+        const duplicate = existingChildren.some((t) => t.tagName.toLowerCase() === tag);
+        if (duplicate) continue;
+      }
+
+      const cloned = child.cloneNode(true) as Element;
+      const childOrder = ATTRIBUTES_CHILD_ORDER.indexOf(
+        tag as (typeof ATTRIBUTES_CHILD_ORDER)[number],
+      );
+      if (childOrder < 0) {
+        targetAttrs.appendChild(cloned);
+        continue;
+      }
+      const childStaffNum = Number.parseInt(child.getAttribute("number") || "1", 10) || 1;
+      const insertBefore = existingChildren.find((t) => {
+        const existingTag = t.tagName.toLowerCase();
+        const existingOrder = ATTRIBUTES_CHILD_ORDER.indexOf(
+          existingTag as (typeof ATTRIBUTES_CHILD_ORDER)[number],
+        );
+        if (existingOrder < 0) return false;
+        if (existingOrder > childOrder) return true;
+        if (
+          existingOrder === childOrder &&
+          (tag === "clef" || tag === "staff-details") &&
+          existingTag === tag
+        ) {
+          const existingStaffNum = Number.parseInt(t.getAttribute("number") || "1", 10) || 1;
+          return existingStaffNum > childStaffNum;
+        }
+        return false;
+      });
+      targetAttrs.insertBefore(cloned, insertBefore ?? null);
+    }
+  }
+  void doc;
+}
+
+function migrateInitialTempoDirections(sourceMeasure: Element, targetMeasure: Element): void {
+  const tempoDirs = Array.from(sourceMeasure.children).filter(isTempoDirectionElement);
+  if (tempoDirs.length === 0) return;
+
+  const targetAlreadyHasTempo = Array.from(targetMeasure.children).some(isTempoDirectionElement);
+  if (targetAlreadyHasTempo) return;
+
+  const targetAttrs = Array.from(targetMeasure.children).find(
+    (c) => c.tagName.toLowerCase() === "attributes",
+  );
+  const insertRef = targetAttrs ? targetAttrs.nextSibling : targetMeasure.firstChild;
+  for (const tempoDir of tempoDirs) {
+    targetMeasure.insertBefore(tempoDir.cloneNode(true), insertRef);
+  }
+}
+
+function getEffectiveMeasureStructureMeta(
+  partEl: Element,
+  upToMeasureIdx: number,
+): { divisions: number; beats: number; beatType: number; stavesCount: number } {
+  const measures = Array.from(partEl.getElementsByTagName("measure"));
+  const { divisions } = getEffectiveDivisionsAndFifths(partEl, upToMeasureIdx);
+  let beats = 4;
+  let beatType = 4;
+  let stavesCount = 1;
+  let maxClefStaff = 1;
+
+  for (let i = 0; i <= Math.min(upToMeasureIdx, measures.length - 1); i++) {
+    const attrEls = Array.from(measures[i].children).filter(
+      (c) => c.tagName.toLowerCase() === "attributes",
+    );
+    for (const attrs of attrEls) {
+      const stavesEl = attrs.getElementsByTagName("staves")[0];
+      if (stavesEl?.textContent) {
+        const parsedStaves = Number.parseInt(stavesEl.textContent.trim(), 10);
+        if (Number.isFinite(parsedStaves) && parsedStaves >= 1) {
+          stavesCount = parsedStaves;
+        }
+      }
+      for (const clefEl of Array.from(attrs.getElementsByTagName("clef"))) {
+        const clefNum = Number.parseInt(clefEl.getAttribute("number") || "1", 10);
+        if (Number.isFinite(clefNum) && clefNum >= 1) {
+          maxClefStaff = Math.max(maxClefStaff, clefNum);
+        }
+      }
+      const timeEl = attrs.getElementsByTagName("time")[0];
+      if (timeEl) {
+        const b = Number.parseInt(timeEl.getElementsByTagName("beats")[0]?.textContent || "", 10);
+        const bt = Number.parseInt(timeEl.getElementsByTagName("beat-type")[0]?.textContent || "", 10);
+        if (Number.isFinite(b) && b > 0) beats = b;
+        if (Number.isFinite(bt) && bt > 0) beatType = bt;
+      }
+    }
+  }
+
+  return {
+    divisions,
+    beats,
+    beatType,
+    stavesCount: Math.max(stavesCount, maxClefStaff, 1),
+  };
+}
+
+function clearMeasureToFullMeasureRests(
+  doc: Document,
+  partEl: Element,
+  measureEl: Element,
+  measureIdx: number,
+): void {
+  const { divisions, beats, beatType, stavesCount } = getEffectiveMeasureStructureMeta(
+    partEl,
+    measureIdx,
+  );
+  const measureDiv = Math.max(1, Math.round(divisions * beats * getBeatUnitQuarters(beatType)));
+
+  for (const child of Array.from(measureEl.children)) {
+    const tag = child.tagName.toLowerCase();
+    if (tag === "attributes" || tag === "print" || tag === "barline") continue;
+    if (isTempoDirectionElement(child)) continue;
+    measureEl.removeChild(child);
+  }
+
+  const rightBarline = Array.from(measureEl.children).find(
+    (c) => c.tagName.toLowerCase() === "barline" && (c.getAttribute("location") || "right") === "right",
+  ) ?? null;
+
+  const insertFullMeasureRest = (voice: string, staffNum: number | null) => {
+    const noteEl = doc.createElement("note");
+    const restEl = doc.createElement("rest");
+    restEl.setAttribute("measure", "yes");
+    noteEl.appendChild(restEl);
+    setElementText(doc, noteEl, "duration", String(measureDiv));
+    setElementText(doc, noteEl, "voice", voice);
+    if (staffNum !== null) setElementText(doc, noteEl, "staff", String(staffNum));
+    measureEl.insertBefore(noteEl, rightBarline);
+  };
+
+  if (stavesCount >= 2) {
+    for (let s = 1; s <= stavesCount; s++) {
+      insertFullMeasureRest(String(s), s);
+      if (s < stavesCount) {
+        const backupEl = doc.createElement("backup");
+        setElementText(doc, backupEl, "duration", String(measureDiv));
+        measureEl.insertBefore(backupEl, rightBarline);
+      }
+    }
+  } else {
+    insertFullMeasureRest("1", null);
+  }
+
+  recomputePartAccidentals(doc, partEl);
+}
+
 export function deleteMeasureFromAllParts(xmlStr: string, measureNumber: number): string | null {
   const doc = parseXmlDoc(xmlStr);
   if (!doc) return null;
@@ -3207,30 +3413,25 @@ export function deleteMeasureFromAllParts(xmlStr: string, measureNumber: number)
   const parts = Array.from(doc.getElementsByTagName("part"));
   if (parts.length === 0) return null;
 
+  let mutated = false;
+
   for (const partEl of parts) {
     const measures = Array.from(partEl.getElementsByTagName("measure"));
-    if (measures.length <= 1) return null;
+    if (measures.length === 0) continue;
 
     const delIdx = measures.findIndex((m, idx) => getMeasureNumber(m, idx) === measureNumber);
     if (delIdx < 0) continue;
 
+    if (measures.length === 1) {
+      clearMeasureToFullMeasureRests(doc, partEl, measures[0], 0);
+      mutated = true;
+      continue;
+    }
+
     const removed = measures[delIdx];
     if (delIdx === 0 && measures[1]) {
-      const attrs = removed.getElementsByTagName("attributes")[0];
-      if (attrs && !measures[1].getElementsByTagName("attributes")[0]) {
-        measures[1].insertBefore(attrs.cloneNode(true), measures[1].firstChild);
-      }
-      const tempoDir = Array.from(removed.children).find(
-        (c) => c.tagName.toLowerCase() === "direction" && c.getElementsByTagName("sound").length > 0,
-      );
-      if (tempoDir && !Array.from(measures[1].children).some((c) => c.tagName.toLowerCase() === "direction" && c.getElementsByTagName("sound").length > 0)) {
-        const nextAttrs = measures[1].getElementsByTagName("attributes")[0];
-        if (nextAttrs && nextAttrs.nextSibling) {
-          measures[1].insertBefore(tempoDir.cloneNode(true), nextAttrs.nextSibling);
-        } else {
-          measures[1].insertBefore(tempoDir.cloneNode(true), measures[1].firstChild);
-        }
-      }
+      mergeInitialAttributesIntoMeasure(doc, removed, measures[1]);
+      migrateInitialTempoDirections(removed, measures[1]);
     }
 
     // Preserve final barline if deleting the last measure
@@ -3269,9 +3470,253 @@ export function deleteMeasureFromAllParts(xmlStr: string, measureNumber: number)
       }
     }
     recomputePartAccidentals(doc, partEl);
+    mutated = true;
   }
 
-  return serializeXmlDoc(doc);
+  return mutated ? serializeXmlDoc(doc) : null;
+}
+
+export function getMusicXmlMeasureNumbers(xmlStr: string): number[] {
+  const doc = parseXmlDoc(xmlStr);
+  if (!doc) return [];
+  const partEl = doc.getElementsByTagName("part")[0];
+  if (!partEl) return [];
+  return Array.from(partEl.getElementsByTagName("measure")).map((m, idx) => getMeasureNumber(m, idx));
+}
+
+export function clampMeasureNumberToXml(xmlStr: string, measureNumber: number | null): number | null {
+  if (measureNumber === null || !Number.isFinite(measureNumber)) return null;
+  const valid = getMusicXmlMeasureNumbers(xmlStr);
+  if (valid.length === 0) return null;
+  if (valid.includes(measureNumber)) return measureNumber;
+  if (measureNumber <= valid[0]) return valid[0];
+  if (measureNumber >= valid[valid.length - 1]) return valid[valid.length - 1];
+  let best = valid[0];
+  let bestDist = Math.abs(valid[0] - measureNumber);
+  for (const num of valid) {
+    const dist = Math.abs(num - measureNumber);
+    if (dist < bestDist) {
+      best = num;
+      bestDist = dist;
+    }
+  }
+  return best;
+}
+
+export function revalidateSelectionForXml(
+  xmlStr: string,
+  selectedTarget: XmlNoteTarget | null,
+  selectedMeasureNumber: number | null,
+): { target: XmlNoteTarget | null; measureNumber: number | null } {
+  const doc = parseXmlDoc(xmlStr);
+  if (!doc) return { target: null, measureNumber: null };
+
+  const parts = Array.from(doc.getElementsByTagName("part"));
+  if (parts.length === 0) return { target: null, measureNumber: null };
+
+  if (selectedTarget !== null) {
+    const clampedPartIdx = Math.max(0, Math.min(parts.length - 1, selectedTarget.partIndex));
+    const directMatch = findTargetNoteElement(doc, {
+      ...selectedTarget,
+      partIndex: clampedPartIdx,
+    });
+    if (directMatch) {
+      // Compute canonical onsetWhole and pitchMidi from the matched element
+      const measures = Array.from(directMatch.partEl.getElementsByTagName("measure"));
+      let divisions = 1;
+      let curWhole = 0;
+      let matchedOnsetWhole = selectedTarget.onsetWhole;
+      let matchedMidi: number | null = selectedTarget.pitchMidi;
+
+      for (let mIdx = 0; mIdx <= directMatch.measureIdx; mIdx++) {
+        const m = measures[mIdx];
+        let offsetDiv = 0;
+        let lastNoteStartDiv = 0;
+        let maxDiv = 0;
+        for (const child of Array.from(m.children)) {
+          const tag = child.tagName.toLowerCase();
+          if (tag === "attributes") {
+            const divTxt = child.getElementsByTagName("divisions")[0]?.textContent;
+            const d = divTxt ? Number.parseFloat(divTxt) : NaN;
+            if (Number.isFinite(d) && d > 0) divisions = d;
+          } else if (tag === "backup") {
+            const d = Number.parseFloat(child.getElementsByTagName("duration")[0]?.textContent || "0");
+            if (Number.isFinite(d) && d > 0) offsetDiv = Math.max(0, offsetDiv - d);
+          } else if (tag === "forward") {
+            const d = Number.parseFloat(child.getElementsByTagName("duration")[0]?.textContent || "0");
+            if (Number.isFinite(d) && d > 0) {
+              offsetDiv += d;
+              maxDiv = Math.max(maxDiv, offsetDiv);
+            }
+          } else if (tag === "note") {
+            const isChord = child.getElementsByTagName("chord").length > 0;
+            const noteDiv = isChord ? lastNoteStartDiv : offsetDiv;
+            if (child === directMatch.noteEl) {
+              matchedOnsetWhole = curWhole + noteDiv / (divisions * 4);
+              const pitchEl = child.getElementsByTagName("pitch")[0];
+              if (pitchEl && child.getElementsByTagName("rest").length === 0) {
+                const step = (pitchEl.getElementsByTagName("step")[0]?.textContent || "C").trim().toUpperCase();
+                const alter = Number.parseInt(pitchEl.getElementsByTagName("alter")[0]?.textContent || "0", 10) || 0;
+                const oct = Number.parseInt(pitchEl.getElementsByTagName("octave")[0]?.textContent || "4", 10) || 4;
+                matchedMidi = (oct + 1) * 12 + (STEP_TO_PC[step] ?? 0) + alter;
+              } else {
+                matchedMidi = null;
+              }
+            }
+            if (!isChord && child.getElementsByTagName("grace").length === 0) {
+              const dur = Number.parseFloat(child.getElementsByTagName("duration")[0]?.textContent || "0");
+              lastNoteStartDiv = offsetDiv;
+              if (Number.isFinite(dur) && dur > 0) {
+                offsetDiv += dur;
+                maxDiv = Math.max(maxDiv, offsetDiv);
+              }
+            }
+          }
+        }
+        curWhole += (maxDiv > 0 ? maxDiv : divisions * 4) / (divisions * 4);
+      }
+
+      return {
+        target: {
+          partIndex: clampedPartIdx,
+          measureNumber: getMeasureNumber(directMatch.measureEl, directMatch.measureIdx),
+          onsetWhole: matchedOnsetWhole,
+          pitchMidi: matchedMidi,
+          staffNumber: directMatch.staffNumber,
+          voice: directMatch.voice,
+          noteIndex: directMatch.noteIdxInMeasure,
+          noteId: selectedTarget.noteId,
+        },
+        measureNumber: null,
+      };
+    }
+
+    const partEl = parts[clampedPartIdx];
+    const measures = Array.from(partEl.getElementsByTagName("measure"));
+    if (measures.length === 0) return { target: null, measureNumber: null };
+
+    const validMeasureNums = measures.map((m, idx) => getMeasureNumber(m, idx));
+    let clampedMeasureNum = validMeasureNums[0];
+    if (validMeasureNums.includes(selectedTarget.measureNumber)) {
+      clampedMeasureNum = selectedTarget.measureNumber;
+    } else if (selectedTarget.measureNumber >= validMeasureNums[validMeasureNums.length - 1]) {
+      clampedMeasureNum = validMeasureNums[validMeasureNums.length - 1];
+    } else if (selectedTarget.measureNumber > validMeasureNums[0]) {
+      let bestDist = Infinity;
+      for (const n of validMeasureNums) {
+        const d = Math.abs(n - selectedTarget.measureNumber);
+        if (d < bestDist) {
+          bestDist = d;
+          clampedMeasureNum = n;
+        }
+      }
+    }
+
+    const targetMeasureIdx = measures.findIndex((m, idx) => getMeasureNumber(m, idx) === clampedMeasureNum);
+    if (targetMeasureIdx < 0) return { target: null, measureNumber: clampedMeasureNum };
+
+    let divisions = 1;
+    let curWhole = 0;
+    let bestFallback: {
+      target: XmlNoteTarget;
+      staffPenalty: number;
+      onsetDist: number;
+      pitchPenalty: number;
+    } | null = null;
+
+    for (let mIdx = 0; mIdx <= targetMeasureIdx; mIdx++) {
+      const m = measures[mIdx];
+      let offsetDiv = 0;
+      let lastNoteStartDiv = 0;
+      let maxDiv = 0;
+      let noteCounter = 0;
+      for (const child of Array.from(m.children)) {
+        const tag = child.tagName.toLowerCase();
+        if (tag === "attributes") {
+          const divTxt = child.getElementsByTagName("divisions")[0]?.textContent;
+          const d = divTxt ? Number.parseFloat(divTxt) : NaN;
+          if (Number.isFinite(d) && d > 0) divisions = d;
+        } else if (tag === "backup") {
+          const d = Number.parseFloat(child.getElementsByTagName("duration")[0]?.textContent || "0");
+          if (Number.isFinite(d) && d > 0) offsetDiv = Math.max(0, offsetDiv - d);
+        } else if (tag === "forward") {
+          const d = Number.parseFloat(child.getElementsByTagName("duration")[0]?.textContent || "0");
+          if (Number.isFinite(d) && d > 0) {
+            offsetDiv += d;
+            maxDiv = Math.max(maxDiv, offsetDiv);
+          }
+        } else if (tag === "note") {
+          const curNoteIdx = noteCounter++;
+          const isChord = child.getElementsByTagName("chord").length > 0;
+          const noteDiv = isChord ? lastNoteStartDiv : offsetDiv;
+          const noteWhole = curWhole + noteDiv / (divisions * 4);
+          if (mIdx === targetMeasureIdx) {
+            const staffNum = getNoteStaffNumber(child);
+            const voice = getNoteVoice(child);
+            const pitchEl = child.getElementsByTagName("pitch")[0];
+            let midi: number | null = null;
+            if (pitchEl && child.getElementsByTagName("rest").length === 0) {
+              const step = (pitchEl.getElementsByTagName("step")[0]?.textContent || "C").trim().toUpperCase();
+              const alter = Number.parseInt(pitchEl.getElementsByTagName("alter")[0]?.textContent || "0", 10) || 0;
+              const oct = Number.parseInt(pitchEl.getElementsByTagName("octave")[0]?.textContent || "4", 10) || 4;
+              midi = (oct + 1) * 12 + (STEP_TO_PC[step] ?? 0) + alter;
+            }
+            const staffPenalty =
+              selectedTarget.staffNumber !== undefined && staffNum !== selectedTarget.staffNumber ? 1 : 0;
+            const onsetDist = Math.abs(noteWhole - selectedTarget.onsetWhole);
+            const pitchPenalty =
+              selectedTarget.pitchMidi !== null && midi !== selectedTarget.pitchMidi ? 1 : 0;
+            if (
+              !bestFallback ||
+              staffPenalty < bestFallback.staffPenalty ||
+              (staffPenalty === bestFallback.staffPenalty &&
+                (onsetDist < bestFallback.onsetDist - 0.001 ||
+                  (Math.abs(onsetDist - bestFallback.onsetDist) < 0.001 &&
+                    pitchPenalty < bestFallback.pitchPenalty)))
+            ) {
+              bestFallback = {
+                target: {
+                  partIndex: clampedPartIdx,
+                  measureNumber: clampedMeasureNum,
+                  onsetWhole: noteWhole,
+                  pitchMidi: midi,
+                  staffNumber: staffNum,
+                  voice,
+                  noteIndex: curNoteIdx,
+                },
+                staffPenalty,
+                onsetDist,
+                pitchPenalty,
+              };
+            }
+          }
+          if (!isChord && child.getElementsByTagName("grace").length === 0) {
+            const dur = Number.parseFloat(child.getElementsByTagName("duration")[0]?.textContent || "0");
+            lastNoteStartDiv = offsetDiv;
+            if (Number.isFinite(dur) && dur > 0) {
+              offsetDiv += dur;
+              maxDiv = Math.max(maxDiv, offsetDiv);
+            }
+          }
+        }
+      }
+      curWhole += (maxDiv > 0 ? maxDiv : divisions * 4) / (divisions * 4);
+    }
+
+    if (bestFallback) {
+      return { target: bestFallback.target, measureNumber: null };
+    }
+    return { target: null, measureNumber: clampedMeasureNum };
+  }
+
+  if (selectedMeasureNumber !== null) {
+    return {
+      target: null,
+      measureNumber: clampMeasureNumberToXml(xmlStr, selectedMeasureNumber),
+    };
+  }
+
+  return { target: null, measureNumber: null };
 }
 
 function insertNoteInMeasureAt(

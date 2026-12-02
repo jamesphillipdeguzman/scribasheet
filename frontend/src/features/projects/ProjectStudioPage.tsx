@@ -121,6 +121,7 @@ export function ProjectStudioPage() {
     text: string;
     activeTupletActual: number | null;
   }>({ text: "Click a notehead to edit", activeTupletActual: null });
+  const [historyActionTick, setHistoryActionTick] = useState(0);
   const [showShortcutsPopover, setShowShortcutsPopover] = useState(false);
   const [showReferenceSheet, setShowReferenceSheet] = useState<boolean>(() => {
     try {
@@ -834,6 +835,7 @@ export function ProjectStudioPage() {
     setRedoStack((r) => [...r, { scoreData, musicxml }]);
     setScoreData(prev.scoreData);
     setMusicxml(prev.musicxml);
+    setHistoryActionTick((n) => n + 1);
     setSaveStatus("unsaved");
     if (autosaveTimerRef.current) clearTimeout(autosaveTimerRef.current);
     autosaveTimerRef.current = window.setTimeout(() => {
@@ -849,6 +851,7 @@ export function ProjectStudioPage() {
     setUndoStack((s) => [...s, { scoreData, musicxml }]);
     setScoreData(next.scoreData);
     setMusicxml(next.musicxml);
+    setHistoryActionTick((n) => n + 1);
     setSaveStatus("unsaved");
     if (autosaveTimerRef.current) clearTimeout(autosaveTimerRef.current);
     autosaveTimerRef.current = window.setTimeout(() => {
@@ -2519,6 +2522,7 @@ export function ProjectStudioPage() {
                       canRedo={redoStack.length > 0}
                       onUndo={handleUndo}
                       onRedo={handleRedo}
+                      historyActionTick={historyActionTick}
                       playbackRate={playbackRate}
                       tracks={scoreData?.tracks || []}
                       onPrintPdf={() => void handlePrintPdf()}

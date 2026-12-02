@@ -20,6 +20,7 @@ export interface PendingOverflowWarning {
 interface MeasureMeterControlProps {
   measureInfo: MeasureStructureInfo | null;
   disabled?: boolean;
+  popoverResetTick?: number;
   pendingOverflow?: PendingOverflowWarning | null;
   onDismissOverflow?: () => void;
   onApply: (payload: MeasureMeterChangePayload) => void;
@@ -32,6 +33,7 @@ const METER_PRESETS = ["4/4", "3/4", "2/4", "6/8", "3/8", "12/8", "2/2", "5/4"];
 export function MeasureMeterControl({
   measureInfo,
   disabled = false,
+  popoverResetTick = 0,
   pendingOverflow = null,
   onDismissOverflow,
   onApply,
@@ -43,6 +45,12 @@ export function MeasureMeterControl({
   const [customBeats, setCustomBeats] = useState("4");
   const [beatType, setBeatType] = useState(4);
   const [showMeterChange, setShowMeterChange] = useState(false);
+
+  useEffect(() => {
+    if (popoverResetTick > 0) {
+      setOpen(false);
+    }
+  }, [popoverResetTick]);
 
   const mNum = measureInfo?.measureNumber;
   const mBeats = measureInfo?.beatsInActiveUnit;
