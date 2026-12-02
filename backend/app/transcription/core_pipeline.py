@@ -749,6 +749,7 @@ def analyze_timing_and_build_score(
             refined_notes,
             tempo_bpm=tempo_bpm,
             arrangement_detail=settings.arrangement_detail,
+            time_signature=time_sig,
         )
         arranged_notes = arrangement.notes or refined_notes
         arrangement_detail_value = arrangement.arrangement_detail

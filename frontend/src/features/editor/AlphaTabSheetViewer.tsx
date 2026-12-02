@@ -925,7 +925,9 @@ export function AlphaTabSheetViewer({
       data-focus-mode={isFocusMode ? "true" : "false"}
       className={
         isFocusMode
-          ? "fixed inset-0 z-50 flex flex-col gap-3 bg-[#09090F] p-3 sm:p-4 w-screen h-screen overflow-hidden"
+          ? hideToolbar
+            ? "flex-1 h-full min-h-0 flex flex-col w-full min-w-0 overflow-hidden"
+            : "fixed inset-0 z-50 flex flex-col gap-3 bg-[#09090F] p-3 sm:p-4 w-screen h-screen overflow-hidden"
           : "space-y-3 w-full min-w-0"
       }
     >
@@ -1439,7 +1441,7 @@ export function AlphaTabSheetViewer({
             }
           }}
           className={`relative w-full max-w-full overflow-auto rounded-xl border border-[#27273A] bg-[#F8FAFC] p-2 sm:p-4 touch-pan-x touch-pan-y focus:outline-none ${dragTooltip ? "select-none touch-none" : ""
-            } ${isFocusMode ? "flex-1 min-h-0" : "min-h-[280px] max-h-[560px]"
+            } ${isFocusMode ? "flex-1 h-full max-h-none min-h-0 overflow-y-auto" : "min-h-[280px] max-h-[560px]"
             } ${onSeek || editMode ? "cursor-pointer" : ""}`}
         >
           <div className="relative min-w-[560px]">

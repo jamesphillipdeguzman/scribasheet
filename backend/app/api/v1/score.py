@@ -494,6 +494,7 @@ def regenerate_project_arrangement(
             refined_notes,
             tempo_bpm=existing.tempo_bpm,
             arrangement_detail=payload.arrangement_detail,
+            time_signature=existing.time_signature,
         )
         arranged_notes = arrangement.notes or refined_notes
         analysis["arrangement_detail"] = arrangement.arrangement_detail

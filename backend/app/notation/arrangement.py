@@ -8,6 +8,7 @@ arrangement presets.
 from __future__ import annotations
 
 import logging
+import math
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
@@ -32,6 +33,7 @@ class ArrangementConfig:
     # LH bass simplification
     simple_lh_max_cluster: int = 2
     balanced_lh_max_cluster: int = 3
+    simple_lh_merge_max_gap_beats: float = 0.48
     # RH melody / chord prioritization
     simple_rh_max_cluster: int = 2
     balanced_rh_max_cluster: int = 4
@@ -200,6 +202,132 @@ def _simplify_lh_clusters(
     return kept, dropped
 
 
+def _parse_time_signature_beats(time_signature: str) -> tuple[float, tuple[float, ...]]:
+    """Return (quarter_beats_per_measure, strong_beat_offsets_in_measure)."""
+    raw = (time_signature or "4/4").strip()
+    try:
+        num_str, den_str = raw.split("/", 1)
+        beats = max(1, int(num_str))
+        beat_type = max(1, int(den_str))
+    except (ValueError, TypeError):
+        return 4.0, (0.0, 2.0)
+
+    quarter_beats = beats * (4.0 / beat_type)
+    if beat_type == 8 and beats % 3 == 0 and beats >= 6:
+        strong = tuple(i * 1.5 for i in range(max(1, beats // 3)))
+        return quarter_beats, strong
+    if beats >= 4 and beat_type == 4:
+        return quarter_beats, (0.0, 2.0)
+    return quarter_beats, (0.0,)
+
+
+def _simplify_lh_sustained_bass(
+    lh_notes: list[DetectedNote],
+    *,
+    detail: ArrangementDetail,
+    sec_per_beat: float,
+    time_signature: str,
+    cfg: ArrangementConfig,
+    decisions: list[dict[str, Any]],
+) -> tuple[list[DetectedNote], int]:
+    """Merge artificial frame-level/eighth-note re-onsets of sustained LH bass notes in simple mode.
+
+    Preserves genuine repeated attacks supported by velocity/confidence surges,
+    intentional detached gaps, or strong-beat re-articulations, and never merges
+    across measure boundaries.
+    """
+    if detail != "simple" or len(lh_notes) <= 1:
+        return lh_notes, 0
+
+    measure_beats, strong_beats = _parse_time_signature_beats(time_signature)
+    by_pitch: dict[int, list[DetectedNote]] = {}
+    for n in lh_notes:
+        by_pitch.setdefault(n.pitch_midi, []).append(n)
+
+    merged_all: list[DetectedNote] = []
+    merged_count = 0
+
+    for pitch, group in sorted(by_pitch.items()):
+        ordered = sorted(group, key=lambda n: (n.onset_sec, n.offset_sec))
+        kept_pitch: list[DetectedNote] = [ordered[0]]
+        for cur in ordered[1:]:
+            prev = kept_pitch[-1]
+            prev_onset_beats = prev.onset_sec / sec_per_beat
+            cur_onset_beats = cur.onset_sec / sec_per_beat
+            prev_measure_idx = int(math.floor((prev_onset_beats + 1e-4) / measure_beats))
+            cur_measure_idx = int(math.floor((cur_onset_beats + 1e-4) / measure_beats))
+
+            # Never merge across measure boundaries
+            if cur_measure_idx != prev_measure_idx:
+                kept_pitch.append(cur)
+                continue
+
+            gap_beats = (cur.onset_sec - prev.offset_sec) / sec_per_beat
+            if gap_beats > cfg.simple_lh_merge_max_gap_beats:
+                kept_pitch.append(cur)
+                continue
+
+            prev_dur_beats = max(0.0, prev.offset_sec - prev.onset_sec) / sec_per_beat
+            cur_dur_beats = max(0.0, cur.offset_sec - cur.onset_sec) / sec_per_beat
+            prev_conf = float(prev.confidence) if prev.confidence is not None else 0.65
+            cur_conf = float(cur.confidence) if cur.confidence is not None else 0.65
+
+            strong_reattack = (
+                cur.velocity >= prev.velocity + 10
+                or (
+                    cur.confidence is not None
+                    and prev.confidence is not None
+                    and cur_conf >= prev_conf + 0.14
+                    and cur.velocity >= prev.velocity + 3
+                )
+            )
+            clear_articulated_repeat = (
+                gap_beats >= 0.45
+                and prev_dur_beats >= 0.30
+                and cur_dur_beats >= 0.30
+                and cur.velocity >= prev.velocity - 4
+                and cur_conf >= 0.70
+            )
+            beat_in_measure = cur_onset_beats - (cur_measure_idx * measure_beats)
+            on_strong_beat = any(abs(beat_in_measure - sb) <= 0.12 for sb in strong_beats)
+            strong_beat_pulse = (
+                on_strong_beat
+                and gap_beats >= 0.15
+                and prev_dur_beats >= 0.35
+                and cur.velocity >= prev.velocity - 2
+                and cur_conf >= 0.72
+            )
+
+            if strong_reattack or clear_articulated_repeat or strong_beat_pulse:
+                kept_pitch.append(cur)
+                continue
+
+            measure_end_sec = (prev_measure_idx + 1) * measure_beats * sec_per_beat
+            old_offset = prev.offset_sec
+            prev.offset_sec = round(min(measure_end_sec, max(prev.offset_sec, cur.offset_sec)), 4)
+            prev.velocity = max(prev.velocity, cur.velocity)
+            if prev.confidence is not None and cur.confidence is not None:
+                prev.confidence = max(prev.confidence, cur.confidence)
+            merged_count += 1
+            decisions.append(
+                {
+                    "stage": "lh_sustained_bass_merge",
+                    "action": "merge",
+                    "pitch_midi": pitch,
+                    "measure_index": prev_measure_idx,
+                    "onset_sec": round(cur.onset_sec, 4),
+                    "old_offset_sec": round(old_offset, 4),
+                    "new_offset_sec": prev.offset_sec,
+                    "gap_beats": round(gap_beats, 3),
+                }
+            )
+
+        merged_all.extend(kept_pitch)
+
+    merged_all.sort(key=lambda n: (n.onset_sec, n.pitch_midi))
+    return merged_all, merged_count
+
+
 def _simplify_rh_clusters(
     rh_notes: list[DetectedNote],
     *,
@@ -354,6 +482,7 @@ def simplify_arrangement(
     *,
     tempo_bpm: float = 120.0,
     arrangement_detail: str = "balanced",
+    time_signature: str = "4/4",
     config: ArrangementConfig | None = None,
 ) -> ArrangementResult:
     """Produce a non-destructive arrangement from refined transcription notes."""
@@ -391,6 +520,14 @@ def simplify_arrangement(
         cfg=cfg,
         decisions=decisions,
     )
+    kept_lh, lh_merged = _simplify_lh_sustained_bass(
+        kept_lh,
+        detail=detail,
+        sec_per_beat=sec_per_beat,
+        time_signature=time_signature,
+        cfg=cfg,
+        decisions=decisions,
+    )
     kept_rh, rh_dropped = _simplify_rh_clusters(
         rh_notes,
         detail=detail,
@@ -412,6 +549,7 @@ def simplify_arrangement(
         "input_count": len(raw_copy),
         "output_count": len(combined),
         "lh_dropped": lh_dropped,
+        "lh_sustained_merged": lh_merged,
         "rh_dropped": rh_dropped,
         "phrase_gaps_filled": gaps_filled,
     }

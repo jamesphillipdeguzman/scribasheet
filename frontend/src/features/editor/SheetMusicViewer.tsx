@@ -5221,7 +5221,7 @@ export const SheetMusicViewer = memo(function SheetMusicViewer({
           />
         )}
 
-        <div className="flex-1 min-w-0 flex flex-col">
+        <div className={`flex-1 min-w-0 flex flex-col ${isFocusMode ? "min-h-0 h-full" : ""}`}>
           {engine === "alphatab" ? (
             <AlphaTabSheetViewer
               musicxml={activeXml || musicxml}
@@ -5243,7 +5243,7 @@ export const SheetMusicViewer = memo(function SheetMusicViewer({
               onTogglePlay={onTogglePlay}
               onStopPlay={onStopPlay}
               onSeek={onSeek}
-              isFocusMode={false}
+              isFocusMode={isFocusMode}
               onToggleFocusMode={onToggleFocusMode}
               onPrintPdf={onPrintPdf}
               isPrintingPdf={isPrintingPdf}
