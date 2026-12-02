@@ -53,6 +53,7 @@ import {
   clampMeasureNumberToXml,
   computeDiatonicDragPitch,
   convertXmlNoteToRest,
+  cycleChordSelectionTarget,
   deleteMeasureFromAllParts,
   deleteXmlNote,
   type DiatonicPitchResult,
@@ -333,10 +334,20 @@ export const SheetMusicViewer = memo(function SheetMusicViewer({
   const osmdRef = useRef<OpenSheetMusicDisplay | null>(null);
   const osmdContainerElRef = useRef<HTMLDivElement | null>(null);
   const osmdRenderGenRef = useRef(0);
+  interface RenderedNoteHitbox {
+    el: Element;
+    target: XmlNoteTarget;
+    parentStaveNoteEl: Element | null;
+    voiceEntryKey: string;
+    headIndex: number;
+    isRest: boolean;
+  }
   const highlightedSvgRef = useRef<Array<{ el: Element; origFill: string | null }>>([]);
   const selectedSvgRef = useRef<Array<{ el: Element; origFill: string | null }>>([]);
+  const selectedHostElsRef = useRef<Element[]>([]);
   const svgNoteTargetMapRef = useRef<WeakMap<Element, XmlNoteTarget>>(new WeakMap());
-  const renderedNoteHitboxesRef = useRef<Array<{ el: Element; target: XmlNoteTarget }>>([]);
+  const chordGroupMapRef = useRef<WeakMap<Element, RenderedNoteHitbox[]>>(new WeakMap());
+  const renderedNoteHitboxesRef = useRef<RenderedNoteHitbox[]>([]);
   const staffLineSpacingMapRef = useRef<Map<string, number>>(new Map());
   interface MeasureBoundingRect {
     measureNumber: number;
@@ -671,18 +682,49 @@ export const SheetMusicViewer = memo(function SheetMusicViewer({
       else item.el.setAttribute("fill", item.origFill);
       item.el.removeAttribute("data-selected-note");
     }
+    for (const host of selectedHostElsRef.current) {
+      host.removeAttribute("data-selected-notehead");
+    }
     selectedSvgRef.current = [];
+    selectedHostElsRef.current = [];
+  };
+
+  const applySelectedHighlightElements = (nodes: Element[]) => {
+    clearSelectedHighlight();
+    for (const node of nodes) {
+      node.setAttribute("data-selected-notehead", "true");
+      selectedHostElsRef.current.push(node);
+      const els = Array.from(node.querySelectorAll("path, ellipse"));
+      const targets = els.length > 0 ? els : [node];
+      for (const el of targets) {
+        selectedSvgRef.current.push({ el, origFill: el.getAttribute("fill") });
+        el.setAttribute("fill", "#7c3aed");
+        el.setAttribute("data-selected-note", "true");
+      }
+    }
   };
 
   const applySelectedHighlight = (node: Element) => {
-    clearSelectedHighlight();
-    const els = Array.from(node.querySelectorAll("path, ellipse"));
-    const targets = els.length > 0 ? els : [node];
-    for (const el of targets) {
-      selectedSvgRef.current.push({ el, origFill: el.getAttribute("fill") });
-      el.setAttribute("fill", "#7c3aed");
-      el.setAttribute("data-selected-note", "true");
+    applySelectedHighlightElements([node]);
+  };
+
+  const findRenderedHitboxForTarget = (
+    target: XmlNoteTarget,
+    candidates: RenderedNoteHitbox[] = renderedNoteHitboxesRef.current,
+  ): RenderedNoteHitbox | undefined => {
+    if (target.noteId) {
+      const byId = candidates.find((c) => c.target.noteId === target.noteId);
+      if (byId) return byId;
     }
+    return candidates.find(
+      (c) =>
+        c.target.partIndex === target.partIndex &&
+        c.target.measureNumber === target.measureNumber &&
+        Math.abs(c.target.onsetWhole - target.onsetWhole) < 0.025 &&
+        c.target.pitchMidi === target.pitchMidi &&
+        (target.staffNumber === undefined || c.target.staffNumber === target.staffNumber) &&
+        (target.voice === undefined || c.target.voice === undefined || c.target.voice === target.voice),
+    );
   };
 
   const computePlayheadGeometry = (osmd: OpenSheetMusicDisplay): PlayheadRect => {
@@ -1245,7 +1287,8 @@ export const SheetMusicViewer = memo(function SheetMusicViewer({
 
     // Map rendered SVG notehead elements to XmlNoteTarget AND build canonical event -> SVG notehead index
     const newMap = new WeakMap<Element, XmlNoteTarget>();
-    const newHitboxes: Array<{ el: Element; target: XmlNoteTarget }> = [];
+    const newChordGroupMap = new WeakMap<Element, RenderedNoteHitbox[]>();
+    const newHitboxes: RenderedNoteHitbox[] = [];
     const newChordHitboxes: ChordHitbox[] = [];
     const newLyricHitboxes: LyricHitbox[] = [];
     const newSpacingMap = new Map<string, number>();
@@ -1496,7 +1539,9 @@ export const SheetMusicViewer = memo(function SheetMusicViewer({
                 }
               }
 
+              let gveIdx = 0;
               for (const gve of se.graphicalVoiceEntries || []) {
+                const voiceEntryIndex = gveIdx++;
                 let gveNoteIdx = 0;
                 for (const gn of gve.notes || []) {
                   const noteIdxInEntry = gveNoteIdx++;
@@ -1505,38 +1550,82 @@ export const SheetMusicViewer = memo(function SheetMusicViewer({
                   const isRest = typeof gn.sourceNote?.isRest === "function" ? gn.sourceNote.isRest() : false;
                   const halfTone = gn.sourceNote?.Pitch?.halfTone;
                   const midi = typeof halfTone === "number" ? halfTone + 12 : null;
-                  const stableId = `p${staffLoc.partIndex}:m${mNum}:s${staffLoc.staffNumber}:o${Math.round(scoreWhole * 1000)}:p${midi ?? "rest"}`;
+
+                  const gnExt = gn as unknown as {
+                    getNoteheadSVGs?: () => Element[];
+                    vfnoteIndex?: number;
+                    sourceNote?: {
+                      ParentVoiceEntry?: { ParentVoice?: { VoiceId?: number } };
+                    };
+                  };
+                  const rawVoiceId = gnExt.sourceNote?.ParentVoiceEntry?.ParentVoice?.VoiceId;
+                  const voiceStr =
+                    typeof rawVoiceId === "number" && Number.isFinite(rawVoiceId)
+                      ? String(rawVoiceId)
+                      : undefined;
+                  const headIdx =
+                    typeof gnExt.vfnoteIndex === "number" && gnExt.vfnoteIndex >= 0
+                      ? gnExt.vfnoteIndex
+                      : noteIdxInEntry;
+                  const voiceEntryKey = `p${staffLoc.partIndex}:m${mNum}:s${staffLoc.staffNumber}:ve${voiceEntryIndex}:o${Math.round(scoreWhole * 1000)}`;
+                  const stableId = `${voiceEntryKey}:n${headIdx}:p${midi ?? "rest"}`;
                   const target: XmlNoteTarget = {
                     partIndex: staffLoc.partIndex,
                     measureNumber: mNum,
                     onsetWhole: scoreWhole,
                     pitchMidi: midi,
                     staffNumber: staffLoc.staffNumber,
+                    ...(voiceStr ? { voice: voiceStr } : {}),
                     noteId: stableId,
                   };
 
-                  const gnExt = gn as unknown as {
-                    getNoteheadSVGs?: () => Element[];
-                    vfnoteIndex?: number;
-                  };
                   const explicitHeads =
                     typeof gnExt.getNoteheadSVGs === "function" ? gnExt.getNoteheadSVGs() : [];
                   const fallbackHeads = Array.from(svgEl.querySelectorAll("g.vf-notehead"));
-                  const headIdx =
-                    typeof gnExt.vfnoteIndex === "number" ? gnExt.vfnoteIndex : noteIdxInEntry;
-                  const specificHeadEl =
-                    explicitHeads[0] ??
-                    fallbackHeads[headIdx] ??
-                    (!isRest && fallbackHeads.length === 1 ? fallbackHeads[0] : null);
+                  let specificHeadEl: Element | null = null;
+                  if (explicitHeads.length === 1) {
+                    specificHeadEl = explicitHeads[0] ?? null;
+                  } else if (explicitHeads.length > 1) {
+                    specificHeadEl =
+                      explicitHeads[headIdx] ?? explicitHeads[noteIdxInEntry] ?? null;
+                  } else if (fallbackHeads.length > 0) {
+                    specificHeadEl =
+                      fallbackHeads[headIdx] ??
+                      fallbackHeads[noteIdxInEntry] ??
+                      (!isRest && fallbackHeads.length === 1 ? fallbackHeads[0] : null);
+                  }
+                  if (specificHeadEl && newMap.has(specificHeadEl)) {
+                    const candidatePool =
+                      explicitHeads.length > 0 ? explicitHeads : fallbackHeads;
+                    specificHeadEl =
+                      candidatePool.find((h) => !newMap.has(h)) ?? null;
+                  }
 
                   if (specificHeadEl) {
                     newMap.set(specificHeadEl, target);
                     specificHeadEl.setAttribute("data-mxml-note", "true");
+                    specificHeadEl.setAttribute("data-mxml-note-id", stableId);
+                    specificHeadEl.setAttribute("data-mxml-measure", String(mNum));
+                    specificHeadEl.setAttribute("data-mxml-voice-entry", voiceEntryKey);
+                    specificHeadEl.setAttribute("data-mxml-note-index", String(headIdx));
+                    specificHeadEl.setAttribute("data-mxml-pitch", midi !== null ? String(midi) : "rest");
+                    specificHeadEl.setAttribute("data-mxml-staff", String(staffLoc.staffNumber));
                     if (specificHeadEl instanceof SVGElement || specificHeadEl instanceof HTMLElement) {
                       specificHeadEl.style.pointerEvents = "all";
                       specificHeadEl.style.cursor = "pointer";
                     }
-                    newHitboxes.push({ el: specificHeadEl, target });
+                    const hb: RenderedNoteHitbox = {
+                      el: specificHeadEl,
+                      target,
+                      parentStaveNoteEl: svgEl,
+                      voiceEntryKey,
+                      headIndex: headIdx,
+                      isRest,
+                    };
+                    newHitboxes.push(hb);
+                    const group = newChordGroupMap.get(svgEl) ?? [];
+                    group.push(hb);
+                    newChordGroupMap.set(svgEl, group);
                   }
                   if (!newMap.has(svgEl)) {
                     newMap.set(svgEl, target);
@@ -1546,7 +1635,18 @@ export const SheetMusicViewer = memo(function SheetMusicViewer({
                       svgEl.style.cursor = "pointer";
                     }
                     if (!specificHeadEl) {
-                      newHitboxes.push({ el: svgEl, target });
+                      const hb: RenderedNoteHitbox = {
+                        el: svgEl,
+                        target,
+                        parentStaveNoteEl: svgEl,
+                        voiceEntryKey,
+                        headIndex: headIdx,
+                        isRest,
+                      };
+                      newHitboxes.push(hb);
+                      const group = newChordGroupMap.get(svgEl) ?? [];
+                      group.push(hb);
+                      newChordGroupMap.set(svgEl, group);
                     }
                   }
 
@@ -1771,6 +1871,7 @@ export const SheetMusicViewer = memo(function SheetMusicViewer({
     }
 
     svgNoteTargetMapRef.current = newMap;
+    chordGroupMapRef.current = newChordGroupMap;
     renderedNoteHitboxesRef.current = newHitboxes;
     chordHitboxesRef.current = newChordHitboxes;
     lyricHitboxesRef.current = newLyricHitboxes;
@@ -1796,23 +1897,24 @@ export const SheetMusicViewer = memo(function SheetMusicViewer({
 
     const activeSel = selectedTargetRef.current;
     if (activeSel && containerRef.current) {
-      const candidates = newHitboxes.length > 0
-        ? newHitboxes
-        : Array.from(containerRef.current.querySelectorAll('[data-mxml-note="true"]'))
-            .map((el) => ({ el, target: newMap.get(el) }))
-            .filter((item): item is { el: Element; target: XmlNoteTarget } => Boolean(item.target));
-      const matched =
-        (activeSel.noteId
-          ? candidates.find((c) => c.target.noteId === activeSel.noteId)
-          : undefined) ??
-        candidates.find(
-          (c) =>
-            c.target.partIndex === activeSel.partIndex &&
-            c.target.measureNumber === activeSel.measureNumber &&
-            Math.abs(c.target.onsetWhole - activeSel.onsetWhole) < 0.025 &&
-            c.target.pitchMidi === activeSel.pitchMidi &&
-            (activeSel.staffNumber === undefined || c.target.staffNumber === activeSel.staffNumber),
-        );
+      const candidates: RenderedNoteHitbox[] =
+        newHitboxes.length > 0
+          ? newHitboxes
+          : Array.from(containerRef.current.querySelectorAll('[data-mxml-note="true"]'))
+              .map((el) => {
+                const t = newMap.get(el);
+                if (!t) return null;
+                return {
+                  el,
+                  target: t,
+                  parentStaveNoteEl: el.closest("g.vf-stavenote"),
+                  voiceEntryKey: el.getAttribute("data-mxml-voice-entry") || "",
+                  headIndex: Number.parseInt(el.getAttribute("data-mxml-note-index") || "0", 10) || 0,
+                  isRest: t.pitchMidi === null,
+                };
+              })
+              .filter((item): item is RenderedNoteHitbox => Boolean(item));
+      const matched = findRenderedHitboxForTarget(activeSel, candidates);
       if (matched) {
         applySelectedHighlight(matched.el);
       }
@@ -1834,6 +1936,7 @@ export const SheetMusicViewer = memo(function SheetMusicViewer({
     }
     renderedEventsRef.current = [];
     svgNoteTargetMapRef.current = new WeakMap();
+    chordGroupMapRef.current = new WeakMap();
     renderedNoteHitboxesRef.current = [];
     chordHitboxesRef.current = [];
     lyricHitboxesRef.current = [];
@@ -2736,6 +2839,41 @@ export const SheetMusicViewer = memo(function SheetMusicViewer({
         }
         return;
       }
+      if (
+        e.altKey &&
+        !e.ctrlKey &&
+        !e.metaKey &&
+        !e.shiftKey &&
+        (e.key === "ArrowUp" || e.key === "ArrowDown")
+      ) {
+        const curTarget = selectedTargetRef.current;
+        if (curTarget) {
+          const cycled = cycleChordSelectionTarget(
+            currentXml,
+            curTarget,
+            e.key === "ArrowUp" ? "up" : "down",
+          );
+          if (cycled) {
+            e.preventDefault();
+            e.stopPropagation();
+            selectedTargetRef.current = cycled;
+            setSelectedTarget(cycled);
+            lastEnteredTargetRef.current = null;
+            selectedMeasureNumberRef.current = null;
+            setSelectedMeasureNumber(null);
+            setSelectedMeasureRect(null);
+            if (cycled.pitchMidi !== null) {
+              lastEnteredMidiRef.current = cycled.pitchMidi;
+              midiSynth.auditionNotes([cycled.pitchMidi]);
+            }
+            const matchedHb = findRenderedHitboxForTarget(cycled);
+            if (matchedHb) {
+              applySelectedHighlight(matchedHb.el);
+            }
+          }
+        }
+        return;
+      }
       if (e.ctrlKey || e.metaKey || e.altKey) return;
 
       if (noteInputMode && /^[a-g]$/i.test(e.key)) {
@@ -2997,59 +3135,152 @@ export const SheetMusicViewer = memo(function SheetMusicViewer({
   }, [cleanupDragVisuals]);
 
   const resolveNoteTargetAtEvent = useCallback(
-    (e: { target: EventTarget | null; clientX: number; clientY: number }): { el: Element; target: XmlNoteTarget } | null => {
-      let ancestorMatch: { el: Element; target: XmlNoteTarget } | null = null;
-      let node: Element | null = e.target as Element | null;
+    (e: {
+      target: EventTarget | null;
+      clientX: number;
+      clientY: number;
+      shiftKey?: boolean;
+    }): {
+      el: Element;
+      target: XmlNoteTarget;
+      isChordGroup?: boolean;
+      chordElements?: Element[];
+    } | null => {
+      const targetEl = e.target as Element | null;
+      let directHeadMatch: { el: Element; target: XmlNoteTarget } | null = null;
+      let sharedStaveNote: {
+        el: Element;
+        target: XmlNoteTarget;
+        members: RenderedNoteHitbox[];
+      } | null = null;
+
+      let node: Element | null = targetEl;
       while (node && node !== containerRef.current) {
         const mapped = svgNoteTargetMapRef.current.get(node);
+        const mappedMembers = chordGroupMapRef.current.get(node) ?? [];
+        const domHeadCount =
+          typeof node.querySelectorAll === "function"
+            ? node.querySelectorAll("g.vf-notehead").length
+            : 0;
+        const isSharedChordGroup =
+          node.classList?.contains("vf-stavenote") &&
+          (mappedMembers.length > 1 || domHeadCount > 1);
         if (mapped) {
-          const isSharedChordGroup =
-            node.classList?.contains("vf-stavenote") && node.querySelectorAll("g.vf-notehead").length > 1;
-          if (!isSharedChordGroup) {
-            return { el: node, target: mapped };
+          if (isSharedChordGroup) {
+            if (!sharedStaveNote) {
+              sharedStaveNote = { el: node, target: mapped, members: mappedMembers };
+            }
+          } else if (!directHeadMatch) {
+            directHeadMatch = { el: node, target: mapped };
           }
-          if (!ancestorMatch) ancestorMatch = { el: node, target: mapped };
+        } else if (isSharedChordGroup && !sharedStaveNote && mappedMembers.length > 0) {
+          sharedStaveNote = { el: node, target: mappedMembers[0].target, members: mappedMembers };
         }
         node = node.parentElement;
       }
 
-      if (Number.isFinite(e.clientX) && Number.isFinite(e.clientY)) {
+      const toResult = (hb: { el: Element; target: XmlNoteTarget; parentStaveNoteEl?: Element | null }) => {
+        const staveEl =
+          hb.parentStaveNoteEl ??
+          (typeof hb.el.closest === "function" ? hb.el.closest("g.vf-stavenote") : null);
+        const members = staveEl ? chordGroupMapRef.current.get(staveEl) ?? [] : [];
+        if (e.shiftKey && staveEl && members.length > 1) {
+          return {
+            el: staveEl,
+            target: hb.target,
+            isChordGroup: true,
+            chordElements: members.map((m) => m.el),
+          };
+        }
+        return { el: hb.el, target: hb.target, isChordGroup: false };
+      };
+
+      const hasPointerCoords =
+        Number.isFinite(e.clientX) &&
+        Number.isFinite(e.clientY) &&
+        (e.clientX !== 0 || e.clientY !== 0);
+
+      if (hasPointerCoords) {
         const hitboxes = renderedNoteHitboxesRef.current;
-        let best: { el: Element; target: XmlNoteTarget; distSq: number } | null = null;
-        for (const hb of hitboxes) {
-          if (typeof hb.el.getBoundingClientRect !== "function") continue;
-          const rect = hb.el.getBoundingClientRect();
-          if (rect.width <= 0 || rect.height <= 0) continue;
-          const pad = 6;
-          if (
-            e.clientX >= rect.left - pad &&
-            e.clientX <= rect.right + pad &&
-            e.clientY >= rect.top - pad &&
-            e.clientY <= rect.bottom + pad
-          ) {
-            const cx = (rect.left + rect.right) / 2;
-            const cy = (rect.top + rect.bottom) / 2;
-            const distSq = (e.clientX - cx) ** 2 + (e.clientY - cy) ** 2;
-            if (!best || distSq < best.distSq) {
-              best = { el: hb.el, target: hb.target, distSq };
+        const findClosestHitbox = (pad: number): RenderedNoteHitbox | null => {
+          let best: { hb: RenderedNoteHitbox; distSq: number } | null = null;
+          for (const hb of hitboxes) {
+            if (typeof hb.el.getBoundingClientRect !== "function") continue;
+            const rect = hb.el.getBoundingClientRect();
+            if (rect.width <= 0 || rect.height <= 0) continue;
+            if (
+              e.clientX >= rect.left - pad &&
+              e.clientX <= rect.right + pad &&
+              e.clientY >= rect.top - pad &&
+              e.clientY <= rect.bottom + pad
+            ) {
+              const cx = (rect.left + rect.right) / 2;
+              const cy = (rect.top + rect.bottom) / 2;
+              const distSq = (e.clientX - cx) ** 2 + (e.clientY - cy) ** 2;
+              if (!best || distSq < best.distSq) {
+                best = { hb, distSq };
+              }
             }
           }
+          return best?.hb ?? null;
+        };
+
+        // Pass 1: exact notehead containment (handles overlapping noteheads such as minor 2nds)
+        const strictHit = findClosestHitbox(0);
+        if (strictHit) return toResult(strictHit);
+
+        // Pass 2: small boundary tolerance around individual notehead hitboxes
+        const paddedHit = findClosestHitbox(6);
+        if (paddedHit) return toResult(paddedHit);
+
+        // Pass 3: clicked an accidental or ledger line attached to a stacked chord
+        const clickedModifierOrLedger = Boolean(
+          targetEl?.closest?.(".vf-modifiers, .vf-accidental, .vf-ledger-line"),
+        );
+        if (sharedStaveNote && clickedModifierOrLedger && sharedStaveNote.members.length > 0) {
+          let closestMember: { hb: RenderedNoteHitbox; dy: number } | null = null;
+          for (const m of sharedStaveNote.members) {
+            if (typeof m.el.getBoundingClientRect !== "function") continue;
+            const rect = m.el.getBoundingClientRect();
+            if (rect.width <= 0 && rect.height <= 0) continue;
+            const cy = (rect.top + rect.bottom) / 2;
+            const dy = Math.abs(e.clientY - cy);
+            if (dy <= 24 && (!closestMember || dy < closestMember.dy)) {
+              closestMember = { hb: m, dy };
+            }
+          }
+          if (closestMember) return toResult(closestMember.hb);
         }
-        if (best) return { el: best.el, target: best.target };
       }
 
-      return ancestorMatch;
+      if (directHeadMatch) {
+        return toResult(directHeadMatch);
+      }
+
+      if (sharedStaveNote) {
+        return {
+          el: sharedStaveNote.el,
+          target: sharedStaveNote.target,
+          isChordGroup: true,
+          chordElements:
+            sharedStaveNote.members.length > 0
+              ? sharedStaveNote.members.map((m) => m.el)
+              : undefined,
+        };
+      }
+
+      return null;
     },
     [],
   );
 
   const handleScorePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     if (!editMode || !onMusicXmlChange || (e.button !== undefined && e.button !== 0) || isPlaying) return;
-    const currentXml = resolvedXml ?? musicxml;
+    const currentXml = authoritativeXmlRef.current ?? resolvedXmlRef.current ?? musicxml;
     if (!currentXml) return;
 
     const hit = resolveNoteTargetAtEvent(e);
-    if (!hit) return;
+    if (!hit || hit.isChordGroup) return;
 
     const mapped = hit.target;
     const info = getXmlNoteInfo(currentXml, mapped);
@@ -3157,7 +3388,7 @@ export const SheetMusicViewer = memo(function SheetMusicViewer({
 
     if (moved) {
       suppressNextClickRef.current = true;
-      const currentXml = resolvedXml ?? musicxml;
+      const currentXml = authoritativeXmlRef.current ?? resolvedXmlRef.current ?? musicxml;
       if (stepDelta !== 0 && currentXml) {
         const res = setXmlNotePitch(currentXml, target, {
           step: previewPitch.step,
@@ -3188,7 +3419,15 @@ export const SheetMusicViewer = memo(function SheetMusicViewer({
   };
 
   const resolveAuditionPitchesForHit = useCallback(
-    (xml: string | null | undefined, hit: { el: Element; target: XmlNoteTarget }): number[] => {
+    (
+      xml: string | null | undefined,
+      hit: {
+        el: Element;
+        target: XmlNoteTarget;
+        isChordGroup?: boolean;
+        chordElements?: Element[];
+      },
+    ): number[] => {
       const resolveSingleTargetMidi = (target: XmlNoteTarget): number | null => {
         if (xml) {
           const info = getXmlNoteInfo(xml, target);
@@ -3201,17 +3440,29 @@ export const SheetMusicViewer = memo(function SheetMusicViewer({
           : null;
       };
 
-      const isSharedChordGroup =
-        hit.el.classList?.contains("vf-stavenote") &&
-        typeof hit.el.querySelectorAll === "function";
-      if (isSharedChordGroup) {
-        const childHeads = Array.from(hit.el.querySelectorAll("g.vf-notehead"));
-        if (childHeads.length > 1) {
+      if (hit.isChordGroup) {
+        const memberTargets: XmlNoteTarget[] = [];
+        if (hit.chordElements && hit.chordElements.length > 0) {
+          for (const el of hit.chordElements) {
+            const t = svgNoteTargetMapRef.current.get(el);
+            if (t) memberTargets.push(t);
+          }
+        } else {
+          const mappedMembers = chordGroupMapRef.current.get(hit.el) ?? [];
+          if (mappedMembers.length > 0) {
+            for (const m of mappedMembers) memberTargets.push(m.target);
+          } else if (typeof hit.el.querySelectorAll === "function") {
+            for (const head of Array.from(hit.el.querySelectorAll("g.vf-notehead"))) {
+              const t = svgNoteTargetMapRef.current.get(head);
+              if (t) memberTargets.push(t);
+            }
+          }
+        }
+
+        if (memberTargets.length > 0) {
           const chordMidis: number[] = [];
-          for (const head of childHeads) {
-            const headTarget = svgNoteTargetMapRef.current.get(head);
-            if (!headTarget) continue;
-            const midi = resolveSingleTargetMidi(headTarget);
+          for (const t of memberTargets) {
+            const midi = resolveSingleTargetMidi(t);
             if (midi !== null) chordMidis.push(midi);
           }
           if (chordMidis.length > 0) {
@@ -3361,18 +3612,25 @@ export const SheetMusicViewer = memo(function SheetMusicViewer({
     // 1. Check notehead click: seeks to the clicked note's exact beat offset, selects when paused, and auditions pitched notes
     const hit = resolveNoteTargetAtEvent(e);
     if (hit) {
+      const currentXml = authoritativeXmlRef.current ?? resolvedXmlRef.current ?? musicxml;
       if (!isPlaying) {
-        const auditionPitches = resolveAuditionPitchesForHit(resolvedXml ?? musicxml, hit);
+        const auditionPitches = resolveAuditionPitchesForHit(currentXml, hit);
         if (auditionPitches.length > 0) {
           midiSynth.auditionNotes(auditionPitches);
         }
       }
       if (!isPlaying && onMusicXmlChange) {
         setEditMode(true);
-        applySelectedHighlight(hit.el);
+        if (hit.isChordGroup && hit.chordElements && hit.chordElements.length > 0) {
+          applySelectedHighlightElements(hit.chordElements);
+        } else {
+          applySelectedHighlight(hit.el);
+        }
+        selectedTargetRef.current = hit.target;
         setSelectedTarget(hit.target);
         lastEnteredTargetRef.current = null;
         if (hit.target.pitchMidi !== null) lastEnteredMidiRef.current = hit.target.pitchMidi;
+        selectedMeasureNumberRef.current = null;
         setSelectedMeasureNumber(null);
         setSelectedMeasureRect(null);
       }

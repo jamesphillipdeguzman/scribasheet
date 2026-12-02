@@ -675,7 +675,14 @@ export function setXmlNotePitch(
   const nextMidi = Math.max(21, Math.min(108, (octave + 1) * 12 + (STEP_TO_PC[step] ?? 0) + alter));
   return {
     xml: serializeXmlDoc(doc),
-    nextTarget: { ...target, pitchMidi: nextMidi },
+    nextTarget: {
+      ...target,
+      pitchMidi: nextMidi,
+      staffNumber: found.staffNumber,
+      voice: found.voice,
+      noteIndex: found.noteIdxInMeasure,
+      noteId: undefined,
+    },
   };
 }
 
@@ -745,7 +752,14 @@ export function setXmlNoteAccidental(
   const nextMidi = Math.max(21, Math.min(108, (oct + 1) * 12 + (STEP_TO_PC[step] ?? 0) + alterVal));
   return {
     xml: serializeXmlDoc(doc),
-    nextTarget: { ...target, pitchMidi: nextMidi },
+    nextTarget: {
+      ...target,
+      pitchMidi: nextMidi,
+      staffNumber: found.staffNumber,
+      voice: found.voice,
+      noteIndex: found.noteIdxInMeasure,
+      noteId: undefined,
+    },
   };
 }
 
@@ -774,6 +788,131 @@ function getTargetChordGroup(measureEl: Element, noteEl: Element): Element[] {
     group.push(mNotes[i]);
   }
   return group;
+}
+
+function computeNoteOnsetWholeInPart(
+  partEl: Element,
+  targetMeasureIdx: number,
+  targetNoteEl: Element,
+): number {
+  const measures = Array.from(partEl.getElementsByTagName("measure"));
+  let divisions = 1;
+  let curWhole = 0;
+
+  for (let mIdx = 0; mIdx <= Math.min(targetMeasureIdx, measures.length - 1); mIdx++) {
+    const m = measures[mIdx];
+    let offsetDiv = 0;
+    let lastNoteStartDiv = 0;
+    let maxDiv = 0;
+
+    for (const child of Array.from(m.children)) {
+      const tag = child.tagName.toLowerCase();
+      if (tag === "attributes") {
+        const divTxt = child.getElementsByTagName("divisions")[0]?.textContent;
+        const d = divTxt ? Number.parseFloat(divTxt) : NaN;
+        if (Number.isFinite(d) && d > 0) divisions = d;
+      } else if (tag === "backup") {
+        const d = Number.parseFloat(child.getElementsByTagName("duration")[0]?.textContent || "0");
+        if (Number.isFinite(d) && d > 0) offsetDiv = Math.max(0, offsetDiv - d);
+      } else if (tag === "forward") {
+        const d = Number.parseFloat(child.getElementsByTagName("duration")[0]?.textContent || "0");
+        if (Number.isFinite(d) && d > 0) {
+          offsetDiv += d;
+          maxDiv = Math.max(maxDiv, offsetDiv);
+        }
+      } else if (tag === "note") {
+        const isChord = child.getElementsByTagName("chord").length > 0;
+        const noteDiv = isChord ? lastNoteStartDiv : offsetDiv;
+        if (child === targetNoteEl) {
+          return curWhole + noteDiv / (divisions * 4);
+        }
+        if (!isChord && child.getElementsByTagName("grace").length === 0) {
+          const dur = Number.parseFloat(child.getElementsByTagName("duration")[0]?.textContent || "0");
+          lastNoteStartDiv = offsetDiv;
+          if (Number.isFinite(dur) && dur > 0) {
+            offsetDiv += dur;
+            maxDiv = Math.max(maxDiv, offsetDiv);
+          }
+        }
+      }
+    }
+    curWhole += (maxDiv > 0 ? maxDiv : divisions * 4) / (divisions * 4);
+  }
+  return curWhole;
+}
+
+/**
+ * Resolve all pitched sibling notes in the same chord as `target`, sorted from lowest to highest MIDI pitch.
+ */
+export function getChordSiblingTargets(
+  xmlStr: string,
+  target: XmlNoteTarget,
+): XmlNoteTarget[] {
+  const doc = parseXmlDoc(xmlStr);
+  if (!doc) return [];
+  const found = findTargetNoteElement(doc, target);
+  if (!found) return [];
+
+  const group = getTargetChordGroup(found.measureEl, found.noteEl);
+  const mNotes = Array.from(found.measureEl.children).filter(
+    (c) => c.tagName.toLowerCase() === "note",
+  );
+  const measureNumber = getMeasureNumber(found.measureEl, found.measureIdx);
+  const onsetWhole = computeNoteOnsetWholeInPart(found.partEl, found.measureIdx, group[0]);
+
+  const siblings: XmlNoteTarget[] = [];
+  for (const el of group) {
+    if (el.getElementsByTagName("rest").length > 0) continue;
+    const pitchEl = el.getElementsByTagName("pitch")[0];
+    if (!pitchEl) continue;
+    const step = (pitchEl.getElementsByTagName("step")[0]?.textContent || "C").trim().toUpperCase();
+    const alter = Number.parseInt(pitchEl.getElementsByTagName("alter")[0]?.textContent || "0", 10) || 0;
+    const oct = Number.parseInt(pitchEl.getElementsByTagName("octave")[0]?.textContent || "4", 10) || 4;
+    const midi = Math.max(0, Math.min(127, (oct + 1) * 12 + (STEP_TO_PC[step] ?? 0) + alter));
+    siblings.push({
+      partIndex: target.partIndex,
+      measureNumber,
+      onsetWhole,
+      pitchMidi: midi,
+      staffNumber: getNoteStaffNumber(el),
+      voice: getNoteVoice(el),
+      noteIndex: mNotes.indexOf(el),
+    });
+  }
+
+  siblings.sort(
+    (a, b) => (a.pitchMidi ?? -1) - (b.pitchMidi ?? -1) || (a.noteIndex ?? 0) - (b.noteIndex ?? 0),
+  );
+  return siblings;
+}
+
+/**
+ * Cycle note selection upward or downward strictly within the active multi-note chord.
+ */
+export function cycleChordSelectionTarget(
+  xmlStr: string,
+  target: XmlNoteTarget,
+  direction: "up" | "down",
+): XmlNoteTarget | null {
+  const siblings = getChordSiblingTargets(xmlStr, target);
+  if (siblings.length <= 1) return null;
+
+  let curIdx =
+    target.noteIndex !== undefined
+      ? siblings.findIndex(
+          (s) => s.noteIndex === target.noteIndex && s.pitchMidi === target.pitchMidi,
+        )
+      : -1;
+  if (curIdx < 0 && target.pitchMidi !== null) {
+    curIdx = siblings.findIndex((s) => s.pitchMidi === target.pitchMidi);
+  }
+  if (curIdx < 0) return null;
+
+  const nextIdx =
+    direction === "up"
+      ? (curIdx + 1) % siblings.length
+      : (curIdx - 1 + siblings.length) % siblings.length;
+  return siblings[nextIdx] ?? null;
 }
 
 function collectConsecutiveFollowingRestsInLane(

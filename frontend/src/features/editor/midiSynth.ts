@@ -76,6 +76,8 @@ export class MidiSynthesizer {
     { inst: Soundfont; loaded: boolean; failed: boolean; loadPromise: Promise<boolean> }
   >();
   private activeOscs: Set<{ stop: () => void }> = new Set();
+  private activeAuditionHandles: Set<{ stop: () => void }> = new Set();
+  private lastTriggeredHandle: { stop: () => void } | null = null;
   private sustainedVoices: Map<number, { release: () => void }> = new Map();
   private wakeScheduledForCtx = new WeakSet<AudioContext>();
   private sustainPedalDown = false;
@@ -497,9 +499,19 @@ export class MidiSynthesizer {
       const fireOnce = () => {
         if (triggered || this.auditionSequenceId !== token) return;
         triggered = true;
+        this.stopActiveAuditionVoices();
         for (const midi of uniquePitches) {
           try {
+            this.lastTriggeredHandle = null;
             this.triggerNote(midi, durationSec, velocity, volume, 0, program);
+            const handle = this.lastTriggeredHandle;
+            this.lastTriggeredHandle = null;
+            if (handle) {
+              this.activeAuditionHandles.add(handle);
+              window.setTimeout(() => {
+                this.activeAuditionHandles.delete(handle);
+              }, Math.ceil((durationSec + 0.5) * 1000));
+            }
           } catch {
             // Ignore audio preview errors in restricted environments
           }
@@ -534,6 +546,18 @@ export class MidiSynthesizer {
     this.auditionNotes([pitchMidi], options);
   }
 
+  private stopActiveAuditionVoices() {
+    for (const handle of Array.from(this.activeAuditionHandles)) {
+      this.activeAuditionHandles.delete(handle);
+      this.activeOscs.delete(handle);
+      try {
+        handle.stop();
+      } catch {
+        // ignore
+      }
+    }
+  }
+
   public triggerNote(
     pitchMidi: number,
     durationSec = 0.35,
@@ -541,7 +565,7 @@ export class MidiSynthesizer {
     volume = 0.7,
     startDelaySec = 0,
     program = 0
-  ) {
+  ): void {
     const ctx = this.ensureContext();
     this.ensureSampler(ctx, program);
     const startAt = ctx.currentTime + Math.max(0, startDelaySec);
@@ -559,6 +583,7 @@ export class MidiSynthesizer {
       });
       const handle = { stop: () => { try { stopFn(); } catch { /* ignore */ } } };
       this.activeOscs.add(handle);
+      this.lastTriggeredHandle = handle;
       window.setTimeout(() => this.activeOscs.delete(handle), Math.ceil((startDelaySec + holdSec + 0.5) * 1000));
       return;
     }
@@ -574,6 +599,7 @@ export class MidiSynthesizer {
       });
       const handle = { stop: () => { try { stopFn(); } catch { /* ignore */ } } };
       this.activeOscs.add(handle);
+      this.lastTriggeredHandle = handle;
       window.setTimeout(() => this.activeOscs.delete(handle), Math.ceil((startDelaySec + holdSec + 0.5) * 1000));
       return;
     }
@@ -644,7 +670,11 @@ export class MidiSynthesizer {
       },
     };
     this.activeOscs.add(handle);
-    osc1.onended = () => this.activeOscs.delete(handle);
+    this.lastTriggeredHandle = handle;
+    osc1.onended = () => {
+      this.activeOscs.delete(handle);
+      this.activeAuditionHandles.delete(handle);
+    };
   }
 
   private releaseSustainedVoiceImmediate(pitchMidi: number) {
@@ -1029,6 +1059,7 @@ export class MidiSynthesizer {
   public stop() {
     this.startToken++;
     this.stopPlaybackOnly();
+    this.stopActiveAuditionVoices();
   }
 
   public dispose() {
