@@ -295,7 +295,7 @@ describe("AlphaTab / OSMD Renderer Switcher", () => {
     osmdSpy.renderCount = 0;
   });
 
-  it("shows AlphaTab | OSMD toggle in toolbar, syncs with View menu, enforces AlphaTab read-only, auto-switches on Edit Notation, and clears overlays on switch back", async () => {
+  it("shows AlphaTab | OSMD toggle in toolbar, syncs with View menu, keeps AlphaTab active on Edit Notation, and preserves score across switches", async () => {
     const onXmlChange = vi.fn();
     render(
       <SheetMusicViewer
@@ -320,7 +320,7 @@ describe("AlphaTab / OSMD Renderer Switcher", () => {
     expect(screen.getByTestId("notation-edit-toolbar")).toBeInTheDocument();
     expect(screen.getByTestId("mock-note-m1").querySelector("path")?.getAttribute("data-selected-note")).toBe("true");
 
-    // 3. View menu selection reflects OSMD; clicking Guitar Tab View switches cleanly to AlphaTab
+    // 3. View menu selection reflects OSMD; clicking Guitar Tab View switches to AlphaTab
     fireEvent.click(screen.getByTestId("notation-menu-view"));
     const osmdMenuItem = screen.getByRole("menuitem", { name: /Sheet Music View \(OSMD\)/i });
     const alphaMenuItem = screen.getByRole("menuitem", { name: /Guitar Tab View \(alphaTab\)/i });
@@ -329,30 +329,27 @@ describe("AlphaTab / OSMD Renderer Switcher", () => {
 
     fireEvent.click(alphaMenuItem);
 
-    // AlphaTab is now active & read-only: toolbar switcher synced, editing toolbar hidden, canonical score untouched
+    // AlphaTab is now active and preserves Edit Mode + canonical score without mutation
     await waitFor(() => {
       expect(within(screen.getByTestId("toolbar-engine-switcher")).getByRole("button", { name: "AlphaTab" })).toHaveAttribute("aria-pressed", "true");
     });
-    expect(screen.queryByTestId("notation-edit-toolbar")).toBeNull();
-    expect(screen.queryByTestId("selected-measure-highlight")).toBeNull();
+    expect(screen.getByTestId("notation-edit-toolbar")).toBeInTheDocument();
     expect(onXmlChange).not.toHaveBeenCalled();
 
-    // 4. Clicking Edit Notation while AlphaTab is active auto-switches to OSMD and enters Edit Mode
+    // 4. Exiting Edit Notation and clicking Edit Notation again while AlphaTab is active keeps AlphaTab selected
+    fireEvent.click(screen.getByRole("button", { name: /Done editing/i }));
+    expect(screen.queryByTestId("notation-edit-toolbar")).toBeNull();
+
     fireEvent.click(screen.getByRole("button", { name: /Edit notation/i }));
     await waitFor(() => {
-      expect(within(screen.getByTestId("toolbar-engine-switcher")).getByRole("button", { name: "OSMD" })).toHaveAttribute("aria-pressed", "true");
+      expect(within(screen.getByTestId("toolbar-engine-switcher")).getByRole("button", { name: "AlphaTab" })).toHaveAttribute("aria-pressed", "true");
       expect(screen.getByTestId("notation-edit-toolbar")).toBeInTheDocument();
     });
 
-    // 5. Clicking AlphaTab in toolbar exits editing cleanly and clears stale overlays without mutating XML
+    // 5. Switching back to OSMD preserves edit mode and score without mutating XML
+    fireEvent.click(within(screen.getByTestId("toolbar-engine-switcher")).getByRole("button", { name: "OSMD" }));
     await screen.findByTestId("mock-note-m2");
-    fireEvent.click(screen.getByTestId("mock-note-m2"));
-    fireEvent.click(within(screen.getByTestId("toolbar-engine-switcher")).getByRole("button", { name: "AlphaTab" }));
-
-    await waitFor(() => {
-      expect(screen.queryByTestId("notation-edit-toolbar")).toBeNull();
-      expect(within(screen.getByTestId("toolbar-engine-switcher")).getByRole("button", { name: "AlphaTab" })).toHaveAttribute("aria-pressed", "true");
-    });
+    expect(screen.getByTestId("notation-edit-toolbar")).toBeInTheDocument();
     expect(onXmlChange).not.toHaveBeenCalled();
   });
 });

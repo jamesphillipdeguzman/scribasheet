@@ -1,10 +1,26 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type MutableRefObject } from "react";
 import * as alphaTab from "@coderline/alphatab";
 import { Loader2, Maximize2, Minimize2, Pause, Play, Printer, Square, ZoomIn, ZoomOut } from "lucide-react";
 import { Button } from "@/components/ui/Button";
+import {
+  extractAlphaTabGeometry,
+  findAlphaTabNoteAtPoint,
+  findMeasureRectAtPoint,
+  type AlphaTabNoteHitbox,
+} from "@/features/editor/alphaTabCoordinateUtils";
 import { resolveTrackVoiceRole } from "@/features/editor/cascadeUtils";
 import { type KeyChangeAction, KeySignatureControl } from "@/features/editor/KeySignatureControl";
+import {
+  computeContiguousMeasureRange,
+  rectsIntersect,
+  toggleMeasureInSelection,
+} from "@/features/editor/measureSelectionUtils";
 import { midiSynth } from "@/features/editor/midiSynth";
+import {
+  getMusicXmlMeasureNumbers,
+  type XmlNoteTarget,
+} from "@/features/editor/musicXmlEditor";
+import { type MeasureBoundingRect } from "@/features/editor/osmdCoordinateUtils";
 import { ReferenceSplitLayout, type ReferenceSheetSplitConfig } from "@/features/editor/ReferenceSplitLayout";
 import { injectChordsIntoMusicXml } from "@/features/editor/musicXmlChords";
 import { normalizeScorePayload } from "@/features/editor/musicXmlNormalization";
@@ -47,6 +63,18 @@ export interface AlphaTabSheetViewerProps {
   onApplyKeySignature?: (targetFifths: number, targetMode: KeyMode, action: KeyChangeAction) => void;
   playbackSequence?: PlaybackSequence | null;
   referenceSheetSplit?: ReferenceSheetSplitConfig;
+  hideToolbar?: boolean;
+  externalZoom?: number;
+  externalFollowCursor?: boolean;
+  canEdit?: boolean;
+  editMode?: boolean;
+  selectedTarget?: XmlNoteTarget | null;
+  selectedMeasures?: number[];
+  selectionAnchorMeasure?: number | null;
+  onSelectNoteTarget?: (target: XmlNoteTarget | null) => void;
+  onSelectMeasures?: (measures: number[], anchor: number | null, focus?: number | null) => void;
+  onClearAllSelection?: () => void;
+  scrollContainerExternalRef?: MutableRefObject<HTMLDivElement | null>;
 }
 
 const SATB_COLORS: Record<string, string> = {
@@ -112,8 +140,29 @@ export function AlphaTabSheetViewer({
   onApplyKeySignature,
   playbackSequence = null,
   referenceSheetSplit,
+  hideToolbar = false,
+  externalZoom,
+  externalFollowCursor,
+  canEdit = false,
+  editMode = false,
+  selectedTarget = null,
+  selectedMeasures = [],
+  selectionAnchorMeasure = null,
+  onSelectNoteTarget,
+  onSelectMeasures,
+  onClearAllSelection,
+  scrollContainerExternalRef,
 }: AlphaTabSheetViewerProps) {
   const scrollContainerRef = useRef<HTMLDivElement>(null);
+  const setScrollContainerRef = useCallback(
+    (node: HTMLDivElement | null) => {
+      (scrollContainerRef as MutableRefObject<HTMLDivElement | null>).current = node;
+      if (scrollContainerExternalRef) {
+        scrollContainerExternalRef.current = node;
+      }
+    },
+    [scrollContainerExternalRef],
+  );
   const surfaceRef = useRef<HTMLDivElement>(null);
   const apiRef = useRef<alphaTab.AlphaTabApi | null>(null);
   const loadedTracksRef = useRef<alphaTab.model.Track[]>([]);
@@ -121,9 +170,39 @@ export function AlphaTabSheetViewer({
   const pendingXmlRef = useRef<string | null>(null);
   const safetyTimerRef = useRef<number | null>(null);
   const safetyRetriedRef = useRef<boolean>(false);
+  const savedScrollRef = useRef<{ top: number; left: number } | null>(null);
+  const noteHitboxesRef = useRef<AlphaTabNoteHitbox[]>([]);
+  const measureRectsRef = useRef<MeasureBoundingRect[]>([]);
+  const suppressNextClickRef = useRef(false);
+  const marqueeSessionRef = useRef<{
+    pointerId: number;
+    startX: number;
+    startY: number;
+    startMeasureNumber: number | null;
+    additive: boolean;
+    baseMeasures: number[];
+    moved: boolean;
+  } | null>(null);
 
-  const [zoom, setZoom] = useState(0.95);
-  const [followCursor, setFollowCursor] = useState(true);
+  const [localZoom, setLocalZoom] = useState(0.95);
+  const [localFollowCursor, setLocalFollowCursor] = useState(true);
+  const zoom = externalZoom ?? localZoom;
+  const followCursor = externalFollowCursor ?? localFollowCursor;
+  const setZoom = setLocalZoom;
+  const setFollowCursor = setLocalFollowCursor;
+  const [selectedMeasureRects, setSelectedMeasureRects] = useState<MeasureBoundingRect[]>([]);
+  const [selectedNoteRect, setSelectedNoteRect] = useState<{
+    left: number;
+    top: number;
+    width: number;
+    height: number;
+  } | null>(null);
+  const [marqueeRect, setMarqueeRect] = useState<{
+    left: number;
+    top: number;
+    width: number;
+    height: number;
+  } | null>(null);
   const [localShowChords, setLocalShowChords] = useState(true);
   const [isRendering, setIsRendering] = useState(false);
   const [renderError, setRenderError] = useState<string | null>(null);
@@ -163,12 +242,82 @@ export function AlphaTabSheetViewer({
   tempoBpmRef.current = tempoBpm;
   const playbackSequenceRef = useRef(playbackSequence);
   playbackSequenceRef.current = playbackSequence;
+  const musicxmlRef = useRef(musicxml);
+  musicxmlRef.current = musicxml;
+  const selectedTargetRef = useRef(selectedTarget);
+  selectedTargetRef.current = selectedTarget;
+  const selectedMeasuresRef = useRef(selectedMeasures);
+  selectedMeasuresRef.current = selectedMeasures;
+  const selectionAnchorMeasureRef = useRef(selectionAnchorMeasure);
+  selectionAnchorMeasureRef.current = selectionAnchorMeasure;
+  const canEditRef = useRef(canEdit);
+  canEditRef.current = canEdit;
+  const onSelectNoteTargetRef = useRef(onSelectNoteTarget);
+  onSelectNoteTargetRef.current = onSelectNoteTarget;
+  const onSelectMeasuresRef = useRef(onSelectMeasures);
+  onSelectMeasuresRef.current = onSelectMeasures;
   const timeline = useMemo(
     () => buildMusicXmlTimeline(musicxml, tempoBpm),
     [musicxml, tempoBpm],
   );
   const timelineRef = useRef(timeline);
   timelineRef.current = timeline;
+
+  const syncSelectionOverlays = useCallback(() => {
+    const activeMeasures = selectedMeasuresRef.current;
+    if (activeMeasures.length === 0) {
+      setSelectedMeasureRects((prev) => (prev.length === 0 ? prev : []));
+    } else {
+      const mSet = new Set(activeMeasures);
+      setSelectedMeasureRects(measureRectsRef.current.filter((r) => mSet.has(r.measureNumber)));
+    }
+
+    const curTarget = selectedTargetRef.current;
+    if (!curTarget) {
+      setSelectedNoteRect(null);
+      return;
+    }
+    const matched =
+      (curTarget.noteId
+        ? noteHitboxesRef.current.find((hb) => hb.noteId === curTarget.noteId)
+        : undefined) ??
+      noteHitboxesRef.current.find(
+        (hb) =>
+          hb.target.partIndex === curTarget.partIndex &&
+          hb.target.measureNumber === curTarget.measureNumber &&
+          Math.abs(hb.target.onsetWhole - curTarget.onsetWhole) < 0.03 &&
+          hb.target.pitchMidi === curTarget.pitchMidi &&
+          (curTarget.staffNumber === undefined || hb.target.staffNumber === curTarget.staffNumber),
+      );
+    setSelectedNoteRect(
+      matched
+        ? {
+            left: matched.left,
+            top: matched.top,
+            width: matched.width,
+            height: matched.height,
+          }
+        : null,
+    );
+  }, []);
+
+  const refreshAlphaTabGeometry = useCallback(() => {
+    const api = apiRef.current;
+    if (!api || !surfaceRef.current) return;
+    const xmlForMapping = lastLoadedXmlRef.current ?? musicxmlRef.current;
+    const { noteHitboxes, measureRects } = extractAlphaTabGeometry(
+      api,
+      surfaceRef.current,
+      xmlForMapping,
+    );
+    noteHitboxesRef.current = noteHitboxes;
+    measureRectsRef.current = measureRects;
+    syncSelectionOverlays();
+  }, [syncSelectionOverlays]);
+
+  useEffect(() => {
+    syncSelectionOverlays();
+  }, [selectedTarget, selectedMeasures, syncSelectionOverlays]);
 
   const durationMs = useMemo(() => {
     const maxNote = notes.reduce((m, n) => Math.max(m, n.offset_sec), 0);
@@ -202,6 +351,12 @@ export function AlphaTabSheetViewer({
       setRenderError(null);
       setIsRendering(true);
       setPayloadStatus("ready");
+      if (scrollContainerRef.current) {
+        savedScrollRef.current = {
+          top: scrollContainerRef.current.scrollTop,
+          left: scrollContainerRef.current.scrollLeft,
+        };
+      }
       const bytes = new TextEncoder().encode(xml);
       const loaded = api.load(bytes);
       if (!loaded) {
@@ -237,6 +392,7 @@ export function AlphaTabSheetViewer({
       settings.core.useWorkers = false;
       settings.core.engine = "svg";
       settings.core.fontDirectory = "/alphatab/font/";
+      settings.core.includeNoteBounds = true;
       settings.display.layoutMode = alphaTab.LayoutMode.Page;
       settings.display.scale = zoom;
       settings.notation.elements.set(alphaTab.NotationElement.EffectChordNames, effectiveShowChords);
@@ -318,6 +474,12 @@ export function AlphaTabSheetViewer({
             setRenderError(null);
             setIsRendering(false);
             setPayloadStatus("ready");
+            refreshAlphaTabGeometry();
+            if (savedScrollRef.current && scrollContainerRef.current) {
+              scrollContainerRef.current.scrollTop = savedScrollRef.current.top;
+              scrollContainerRef.current.scrollLeft = savedScrollRef.current.left;
+              savedScrollRef.current = null;
+            }
             pushExternalPosition(playheadSecRef.current);
             return;
           }
@@ -445,6 +607,7 @@ export function AlphaTabSheetViewer({
             setRenderError(null);
             setIsRendering(false);
             setPayloadStatus("ready");
+            refreshAlphaTabGeometry();
           }
         });
         svgMutationObserver.observe(surfaceEl, { childList: true, subtree: true });
@@ -522,7 +685,24 @@ export function AlphaTabSheetViewer({
     if (loadedTracksRef.current.length > 0) {
       api.render();
     }
-  }, [zoom, followCursor, effectiveShowChords]);
+    refreshAlphaTabGeometry();
+  }, [zoom, followCursor, effectiveShowChords, refreshAlphaTabGeometry]);
+
+  useEffect(() => {
+    let rafId: number | null = null;
+    const handleResize = () => {
+      if (rafId !== null) window.cancelAnimationFrame(rafId);
+      rafId = window.requestAnimationFrame(() => {
+        rafId = null;
+        refreshAlphaTabGeometry();
+      });
+    };
+    window.addEventListener("resize", handleResize);
+    return () => {
+      if (rafId !== null) window.cancelAnimationFrame(rafId);
+      window.removeEventListener("resize", handleResize);
+    };
+  }, [refreshAlphaTabGeometry]);
 
   // Load and normalize MusicXML / MXL / URL payloads into AlphaTab
   useEffect(() => {
@@ -663,7 +843,7 @@ export function AlphaTabSheetViewer({
         } !important; }
       `}</style>
 
-      <div className="flex flex-wrap items-center justify-between gap-2 shrink-0">
+      <div className={hideToolbar ? "hidden" : "flex flex-wrap items-center justify-between gap-2 shrink-0"}>
         <div className="flex flex-wrap items-center gap-2">
           <span className="text-xs font-medium text-[#A1A1AA]">
             Sheet Music Notation (AlphaTab • {Math.round(tempoBpm * playbackRate)} BPM)
@@ -813,13 +993,252 @@ export function AlphaTabSheetViewer({
 
       <ReferenceSplitLayout config={referenceSheetSplit} isFocusMode={isFocusMode}>
         <div
-          ref={scrollContainerRef}
+          ref={setScrollContainerRef}
+          tabIndex={-1}
           data-testid="alphatab-scroll-container"
-          className={`relative w-full max-w-full overflow-auto rounded-xl border border-[#27273A] bg-[#F8FAFC] p-2 sm:p-4 touch-pan-x touch-pan-y ${
+          data-editable={canEdit ? "true" : "false"}
+          onClick={(e) => {
+            if (suppressNextClickRef.current) {
+              suppressNextClickRef.current = false;
+              return;
+            }
+            const surfaceEl = surfaceRef.current;
+            if (!surfaceEl || (noteHitboxesRef.current.length === 0 && measureRectsRef.current.length === 0)) {
+              return;
+            }
+            const sRect = surfaceEl.getBoundingClientRect();
+            const clickX = e.clientX - sRect.left;
+            const clickY = e.clientY - sRect.top;
+
+            // 1. Priority: individual notehead selection + auditioning
+            const noteHit = findAlphaTabNoteAtPoint(noteHitboxesRef.current, clickX, clickY);
+            if (noteHit) {
+              if (!isPlaying && noteHit.target.pitchMidi !== null) {
+                midiSynth.auditionNotes([noteHit.target.pitchMidi]);
+              }
+              if (!isPlaying && canEdit) {
+                onSelectNoteTarget?.(noteHit.target);
+                onSelectMeasures?.([], null, null);
+              }
+              if (onSeek) {
+                const targetSec = resolveScoreSeekSec({
+                  timeline: timelineRef.current,
+                  playbackSequence: playbackSequenceRef.current,
+                  measureNumber: noteHit.target.measureNumber,
+                  onsetWhole: noteHit.target.onsetWhole,
+                  fallbackTempoBpm: tempoBpmRef.current,
+                });
+                if (targetSec !== null) {
+                  onSeek(targetSec);
+                }
+              }
+              return;
+            }
+
+            // 2. Priority: empty measure selection
+            const hitMeasure = findMeasureRectAtPoint(measureRectsRef.current, clickX, clickY);
+            if (hitMeasure) {
+              if (!isPlaying && canEdit) {
+                onSelectNoteTarget?.(null);
+                const curXml = lastLoadedXmlRef.current ?? musicxmlRef.current ?? "";
+                const orderedMeasures = curXml ? getMusicXmlMeasureNumbers(curXml) : [];
+                if (e.shiftKey) {
+                  const anchor =
+                    selectionAnchorMeasureRef.current ??
+                    selectedMeasuresRef.current[0] ??
+                    hitMeasure.measureNumber;
+                  const range =
+                    orderedMeasures.length > 0
+                      ? computeContiguousMeasureRange(orderedMeasures, anchor, hitMeasure.measureNumber)
+                      : [hitMeasure.measureNumber];
+                  onSelectMeasures?.(range, anchor, hitMeasure.measureNumber);
+                } else if (e.ctrlKey || e.metaKey) {
+                  const toggled =
+                    orderedMeasures.length > 0
+                      ? toggleMeasureInSelection(
+                          orderedMeasures,
+                          selectedMeasuresRef.current,
+                          hitMeasure.measureNumber,
+                        )
+                      : selectedMeasuresRef.current.includes(hitMeasure.measureNumber)
+                        ? selectedMeasuresRef.current.filter((m) => m !== hitMeasure.measureNumber)
+                        : [...selectedMeasuresRef.current, hitMeasure.measureNumber];
+                  const stillIn = toggled.includes(hitMeasure.measureNumber);
+                  onSelectMeasures?.(
+                    toggled,
+                    stillIn ? (selectionAnchorMeasureRef.current ?? hitMeasure.measureNumber) : toggled[0] ?? null,
+                    stillIn ? hitMeasure.measureNumber : toggled[toggled.length - 1] ?? null,
+                  );
+                } else {
+                  onSelectMeasures?.([hitMeasure.measureNumber], hitMeasure.measureNumber, hitMeasure.measureNumber);
+                }
+              }
+              if (onSeek && !e.shiftKey && !e.ctrlKey && !e.metaKey) {
+                const targetSec = resolveScoreSeekSec({
+                  timeline: timelineRef.current,
+                  playbackSequence: playbackSequenceRef.current,
+                  measureNumber: hitMeasure.measureNumber,
+                  measureIndex: hitMeasure.measureIndex,
+                  fallbackTempoBpm: tempoBpmRef.current,
+                });
+                if (targetSec !== null) {
+                  onSeek(targetSec);
+                }
+              }
+              return;
+            }
+
+            if (!isPlaying && editMode) {
+              onClearAllSelection?.();
+            }
+          }}
+          onPointerDown={(e) => {
+            if (!canEdit || isPlaying || (e.button !== undefined && e.button !== 0)) return;
+            const surfaceEl = surfaceRef.current;
+            if (!surfaceEl || measureRectsRef.current.length === 0) return;
+            if (!Number.isFinite(e.clientX) || !Number.isFinite(e.clientY)) return;
+            const sRect = surfaceEl.getBoundingClientRect();
+            const startX = e.clientX - sRect.left;
+            const startY = e.clientY - sRect.top;
+            if (findAlphaTabNoteAtPoint(noteHitboxesRef.current, startX, startY)) {
+              return;
+            }
+            const startHit = findMeasureRectAtPoint(measureRectsRef.current, startX, startY);
+            marqueeSessionRef.current = {
+              pointerId: e.pointerId,
+              startX,
+              startY,
+              startMeasureNumber: startHit?.measureNumber ?? null,
+              additive: Boolean(e.ctrlKey || e.metaKey),
+              baseMeasures: [...selectedMeasuresRef.current],
+              moved: false,
+            };
+          }}
+          onPointerMove={(e) => {
+            const session = marqueeSessionRef.current;
+            const surfaceEl = surfaceRef.current;
+            if (!session || session.pointerId !== e.pointerId || !surfaceEl) return;
+            if (!Number.isFinite(e.clientX) || !Number.isFinite(e.clientY)) return;
+            const sRect = surfaceEl.getBoundingClientRect();
+            const curX = e.clientX - sRect.left;
+            const curY = e.clientY - sRect.top;
+            const dx = curX - session.startX;
+            const dy = curY - session.startY;
+            if (!session.moved && Math.hypot(dx, dy) < 6) return;
+            session.moved = true;
+            e.preventDefault();
+            const box = {
+              left: Math.min(session.startX, curX),
+              top: Math.min(session.startY, curY),
+              width: Math.max(2, Math.abs(dx)),
+              height: Math.max(2, Math.abs(dy)),
+            };
+            setMarqueeRect(box);
+
+            const curXml = lastLoadedXmlRef.current ?? musicxmlRef.current ?? "";
+            const orderedMeasures = curXml ? getMusicXmlMeasureNumbers(curXml) : [];
+            const sweptSet = new Set<number>();
+            for (const r of measureRectsRef.current) {
+              if (rectsIntersect(box, r)) sweptSet.add(r.measureNumber);
+            }
+            const endHit = findMeasureRectAtPoint(measureRectsRef.current, curX, curY);
+            if (session.startMeasureNumber !== null && endHit && orderedMeasures.length > 0) {
+              for (const m of computeContiguousMeasureRange(
+                orderedMeasures,
+                session.startMeasureNumber,
+                endHit.measureNumber,
+              )) {
+                sweptSet.add(m);
+              }
+            }
+            const combined = session.additive
+              ? [...session.baseMeasures, ...sweptSet]
+              : Array.from(sweptSet);
+            onSelectNoteTarget?.(null);
+            onSelectMeasures?.(
+              combined,
+              session.startMeasureNumber ?? (combined[0] ?? null),
+              endHit?.measureNumber ?? (combined[combined.length - 1] ?? null),
+            );
+          }}
+          onPointerUp={(e) => {
+            const session = marqueeSessionRef.current;
+            if (!session || session.pointerId !== e.pointerId) return;
+            const { moved } = session;
+            marqueeSessionRef.current = null;
+            setMarqueeRect(null);
+            if (moved) {
+              suppressNextClickRef.current = true;
+            }
+          }}
+          onPointerCancel={(e) => {
+            if (marqueeSessionRef.current?.pointerId === e.pointerId) {
+              marqueeSessionRef.current = null;
+              setMarqueeRect(null);
+            }
+          }}
+          className={`relative w-full max-w-full overflow-auto rounded-xl border border-[#27273A] bg-[#F8FAFC] p-2 sm:p-4 touch-pan-x touch-pan-y focus:outline-none ${
             isFocusMode ? "flex-1 min-h-0" : "min-h-[280px] max-h-[560px]"
-          }`}
+          } ${onSeek || editMode ? "cursor-pointer" : ""}`}
         >
-          <div ref={surfaceRef} data-testid="alphatab-surface" className="relative min-w-[560px]" />
+          <div className="relative min-w-[560px]">
+            <div ref={surfaceRef} data-testid="alphatab-surface" className="relative min-w-[560px]" />
+            {selectedMeasureRects.map((rect) => (
+              <div
+                key={`at-sel-measure-${rect.measureNumber}`}
+                data-testid="selected-measure-highlight"
+                data-measure-number={String(rect.measureNumber)}
+                aria-label={`Selected Measure ${rect.measureNumber}`}
+                style={{
+                  position: "absolute",
+                  left: `${rect.left}px`,
+                  top: `${rect.top}px`,
+                  width: `${rect.width}px`,
+                  height: `${rect.height}px`,
+                  backgroundColor: "rgba(124, 58, 237, 0.12)",
+                  border: "2px solid rgba(124, 58, 237, 0.72)",
+                  borderRadius: "6px",
+                  zIndex: 15,
+                  pointerEvents: "none",
+                }}
+              />
+            ))}
+            {selectedNoteRect && (
+              <div
+                data-testid="alphatab-selected-note-highlight"
+                data-selected-note="true"
+                style={{
+                  position: "absolute",
+                  left: `${selectedNoteRect.left - 2}px`,
+                  top: `${selectedNoteRect.top - 2}px`,
+                  width: `${selectedNoteRect.width + 4}px`,
+                  height: `${selectedNoteRect.height + 4}px`,
+                  backgroundColor: "rgba(124, 58, 237, 0.35)",
+                  border: "2px solid #7c3aed",
+                  borderRadius: "9999px",
+                  zIndex: 18,
+                  pointerEvents: "none",
+                }}
+              />
+            )}
+            {marqueeRect && (
+              <div
+                data-testid="measure-marquee-box"
+                style={{
+                  position: "absolute",
+                  left: `${marqueeRect.left}px`,
+                  top: `${marqueeRect.top}px`,
+                  width: `${marqueeRect.width}px`,
+                  height: `${marqueeRect.height}px`,
+                  backgroundColor: "rgba(124, 58, 237, 0.08)",
+                  border: "1.5px dashed rgba(124, 58, 237, 0.85)",
+                  borderRadius: "4px",
+                  zIndex: 16,
+                  pointerEvents: "none",
+                }}
+              />
+            )}
+          </div>
         </div>
       </ReferenceSplitLayout>
     </div>

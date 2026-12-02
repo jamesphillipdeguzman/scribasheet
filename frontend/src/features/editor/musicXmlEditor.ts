@@ -4742,6 +4742,19 @@ export function musicXmlToScoreNotes(
   const outNotes: ScoreNote[] = [];
   let maxOffsetSec = timeline.totalSec;
 
+  const partStaffCounts = parts.map((partEl) => {
+    const stTxt = partEl.getElementsByTagName("staves")[0]?.textContent;
+    const n = stTxt ? Number.parseInt(stTxt, 10) : 1;
+    return Number.isFinite(n) && n >= 1 ? n : 1;
+  });
+  const partBaseTrackOffsets: number[] = [];
+  let runningStaffOffset = 0;
+  for (const count of partStaffCounts) {
+    partBaseTrackOffsets.push(runningStaffOffset);
+    runningStaffOffset += count;
+  }
+  const totalDeclaredStaves = runningStaffOffset;
+
   parts.forEach((partEl, pIdx) => {
     const measures = Array.from(partEl.getElementsByTagName("measure"));
     let divisions = 1;
@@ -4775,10 +4788,13 @@ export function musicXmlToScoreNotes(
           const durDiv = Number.parseFloat(child.getElementsByTagName("duration")[0]?.textContent || "0");
           const startDiv = isChord ? lastNoteStartDiv : offsetDiv;
           const staffNum = getNoteStaffNumber(child);
+          const expandedTrackSlot = (partBaseTrackOffsets[pIdx] ?? pIdx) + Math.max(0, staffNum - 1);
           const trackIndex =
-            parts.length === 1 && tracks.length >= 2 && staffNum >= 2
-              ? tracks[Math.min(staffNum - 1, tracks.length - 1)]?.index ?? 1
-              : tracks[pIdx]?.index ?? pIdx;
+            tracks.length >= totalDeclaredStaves && totalDeclaredStaves > parts.length
+              ? tracks[expandedTrackSlot]?.index ?? expandedTrackSlot
+              : parts.length === 1 && tracks.length >= 2 && staffNum >= 2
+                ? tracks[Math.min(staffNum - 1, tracks.length - 1)]?.index ?? 1
+                : tracks[pIdx]?.index ?? pIdx;
 
           if (!isGrace && Number.isFinite(durDiv) && durDiv > 0) {
             const startWhole = curWhole + startDiv / (divisions * 4);

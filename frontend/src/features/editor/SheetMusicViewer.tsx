@@ -326,13 +326,7 @@ export const SheetMusicViewer = memo(function SheetMusicViewer({
   );
   const handleEngineChange = (next: "alphatab" | "osmd") => {
     if (next === "alphatab") {
-      setEditMode(false);
-      setNoteInputMode(false);
-      setRestInputMode(false);
       clearSelectedHighlight();
-      selectedTargetRef.current = null;
-      setSelectedTarget(null);
-      setMeasureSelection([], null, null);
       setInlineChordSession(null);
       setInlineLyricSession(null);
       setInlineTempoSession(null);
@@ -2235,7 +2229,7 @@ export const SheetMusicViewer = memo(function SheetMusicViewer({
   const indexRenderedScoreRef = useRef(indexRenderedScore);
   indexRenderedScoreRef.current = indexRenderedScore;
 
-  const disposeOsmdInstance = useCallback(() => {
+  const disposeOsmdInstance = useCallback((preserveMeasureSelection = false) => {
     clearNoteheadHighlights();
     clearSelectedHighlight();
     try {
@@ -2257,7 +2251,9 @@ export const SheetMusicViewer = memo(function SheetMusicViewer({
     tempoHitboxesRef.current = [];
     staffLineSpacingMapRef.current = new Map();
     measureRectsRef.current = [];
-    setMeasureSelection([], null, null);
+    if (!preserveMeasureSelection) {
+      setMeasureSelection([], null, null);
+    }
     setMarqueeRect(null);
     setInlineChordSession(null);
     setInlineLyricSession(null);
@@ -2274,7 +2270,7 @@ export const SheetMusicViewer = memo(function SheetMusicViewer({
     const gen = ++osmdRenderGenRef.current;
 
     if (engine === "alphatab") {
-      disposeOsmdInstance();
+      disposeOsmdInstance(true);
       setIsRendering(false);
       return;
     }
@@ -2639,7 +2635,7 @@ export const SheetMusicViewer = memo(function SheetMusicViewer({
   const activeXmlValue = authoritativeXml ?? resolvedXml ?? musicxml ?? "";
 
   const midiController = useNotationMidiController({
-    isActiveTab: isActiveTab && engine === "osmd",
+    isActiveTab,
     activeXml: activeXmlValue,
     tempoBpm,
     timeSignature,
@@ -3312,7 +3308,7 @@ export const SheetMusicViewer = memo(function SheetMusicViewer({
         setZoom((z) => Math.max(0.5, Number((z - 0.1).toFixed(1))));
         return;
       }
-      if (engine !== "osmd" || !editMode || !currentXml) return;
+      if (!editMode || !currentXml) return;
       if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && lower === "c") {
         const winSel = window.getSelection?.()?.toString();
         if (!winSel && (selectedTargetRef.current || selectedMeasureNumberRef.current !== null)) {
@@ -4573,28 +4569,18 @@ export const SheetMusicViewer = memo(function SheetMusicViewer({
   const effectivePickupBeats =
     workspaceConfig?.pickupBeats ?? effectiveScoreStructure?.pickupBeatsInUnit ?? 1;
 
-  const isOsmdEngine = engine === "osmd";
   const canEditScore = Boolean(onMusicXmlChange);
-  const effectiveEditMode = isOsmdEngine && editMode;
 
   const commonMenuBarProps = {
     sidebarOpen,
     onToggleSidebar: () => setSidebarOpen((v) => !v),
     onOpenSidebarSection: handleOpenSidebarSection,
     canEdit: canEditScore,
-    editMode: effectiveEditMode,
+    editMode,
     isPlaying,
     onTogglePlay,
     onStopPlay,
     onToggleEditMode: () => {
-      if (!isOsmdEngine) {
-        if (isPlaying) {
-          onTogglePlay?.();
-        }
-        handleEngineChange("osmd");
-        setEditMode(true);
-        return;
-      }
       if (!editMode && isPlaying) {
         onTogglePlay?.();
       }
@@ -4661,103 +4647,60 @@ export const SheetMusicViewer = memo(function SheetMusicViewer({
     canSwitchEngine: true,
     engine,
     onEngineChange: handleEngineChange,
-    noteInputActive: isOsmdEngine && noteInputMode,
-    onToggleNoteInput:
-      isOsmdEngine && onMusicXmlChange
-        ? () => {
-            if (!editMode) setEditMode(true);
-            setNoteInputMode((v) => !v);
-          }
-        : undefined,
-    onAddMeasure:
-      isOsmdEngine && onMusicXmlChange
-        ? () => {
-            if (!editMode) setEditMode(true);
-            const nextXml = addMeasureToAllParts(activeXml, selectedTarget?.measureNumber);
-            if (nextXml) applyXmlEdit(nextXml);
-          }
-        : undefined,
-    onAddChordSymbol: isOsmdEngine && onMusicXmlChange ? () => openChordEditor() : undefined,
-    onAddLyrics: isOsmdEngine && onMusicXmlChange ? () => openLyricEditor() : undefined,
-    onAddTempoMarking: isOsmdEngine && onMusicXmlChange ? handleAddTempoMarking : undefined,
+    noteInputActive: noteInputMode,
+    onToggleNoteInput: onMusicXmlChange
+      ? () => {
+          if (!editMode) setEditMode(true);
+          setNoteInputMode((v) => !v);
+        }
+      : undefined,
+    onAddMeasure: onMusicXmlChange
+      ? () => {
+          if (!editMode) setEditMode(true);
+          const nextXml = addMeasureToAllParts(activeXml, selectedTarget?.measureNumber);
+          if (nextXml) applyXmlEdit(nextXml);
+        }
+      : undefined,
+    onAddChordSymbol: onMusicXmlChange ? () => openChordEditor() : undefined,
+    onAddLyrics: onMusicXmlChange ? () => openLyricEditor() : undefined,
+    onAddTempoMarking: onMusicXmlChange ? handleAddTempoMarking : undefined,
     keyFifths,
     keyMode,
     noteCount: effectiveNoteCount,
-    onApplyKeyChange: isOsmdEngine ? onApplyKeySignature : undefined,
-    formatAvailable:
-      isOsmdEngine &&
-      Boolean(
-        workspaceConfig?.onTimeSignatureChange ||
-          workspaceConfig?.onPickupChange ||
-          workspaceConfig?.onClefModeChange ||
-          onApplyKeySignature,
-      ),
+    onApplyKeyChange: onApplyKeySignature,
+    formatAvailable: Boolean(
+      workspaceConfig?.onTimeSignatureChange ||
+        workspaceConfig?.onPickupChange ||
+        workspaceConfig?.onClefModeChange ||
+        onApplyKeySignature,
+    ),
     midiSupported: midiController.webMidi.isSupported,
     midiConnected: midiController.webMidi.status === "connected",
-    onToggleMidiConnection:
-      isOsmdEngine && onMusicXmlChange
-        ? () => {
-            if (midiController.webMidi.status === "connected") {
-              midiController.disconnectMidi();
-            } else {
-              void midiController.webMidi.connect();
-            }
+    onToggleMidiConnection: onMusicXmlChange
+      ? () => {
+          if (midiController.webMidi.status === "connected") {
+            midiController.disconnectMidi();
+          } else {
+            void midiController.webMidi.connect();
           }
-        : undefined,
+        }
+      : undefined,
     micActive: midiController.micActive,
-    onToggleMicInput:
-      isOsmdEngine && onMusicXmlChange
-        ? () => {
-            if (midiController.micActive) {
-              midiController.stopMicInput(false);
-            } else {
-              void midiController.startMicInput();
-            }
+    onToggleMicInput: onMusicXmlChange
+      ? () => {
+          if (midiController.micActive) {
+            midiController.stopMicInput(false);
+          } else {
+            void midiController.startMicInput();
           }
-        : undefined,
+        }
+      : undefined,
     hasMetronome: midiController.hasMetronomeControls,
     metronomeEnabled: Boolean(midiController.metronomeSettings?.enabled),
     onToggleMetronome: midiController.hasMetronomeControls
       ? midiController.toggleStandaloneMetronome
       : undefined,
   };
-
-  if (engine === "alphatab") {
-    return (
-      <div className="space-y-2 w-full min-w-0 max-w-full">
-        <NotationMenuBar {...commonMenuBarProps} />
-        <AlphaTabSheetViewer
-          musicxml={musicxml}
-          scoreTitle={scoreTitle}
-          notes={notes}
-          chords={chords}
-          showChordSymbols={showChordSymbols}
-          onToggleChordSymbols={onToggleChordSymbols}
-          playheadSec={playheadSec}
-          isPlaying={isPlaying}
-          tempoBpm={tempoBpm}
-          keyFifths={keyFifths}
-          keyMode={keyMode}
-          onApplyKeySignature={onApplyKeySignature}
-          playbackRate={playbackRate}
-          tracks={tracks}
-          satbSoloVoice={satbSoloVoice}
-          satbMutedVoices={satbMutedVoices}
-          onTogglePlay={onTogglePlay}
-          onStopPlay={onStopPlay}
-          onSeek={onSeek}
-          isFocusMode={isFocusMode}
-          onToggleFocusMode={onToggleFocusMode}
-          onPrintPdf={onPrintPdf}
-          isPrintingPdf={isPrintingPdf}
-          canPrintPdf={canPrintPdf}
-          printError={printError}
-          playbackSequence={playbackSequence}
-          referenceSheetSplit={referenceSheetSplit}
-        />
-      </div>
-    );
-  }
 
   if (payloadStatus === "empty" && !musicxml?.trim()) {
     return (
@@ -5126,7 +5069,66 @@ export const SheetMusicViewer = memo(function SheetMusicViewer({
         )}
 
         <div className="flex-1 min-w-0 flex flex-col">
-          <ReferenceSplitLayout config={referenceSheetSplit} isFocusMode={isFocusMode}>
+          {engine === "alphatab" ? (
+            <AlphaTabSheetViewer
+              musicxml={activeXml || musicxml}
+              scoreTitle={scoreTitle}
+              notes={notes}
+              chords={chords}
+              showChordSymbols={effectiveShowChords}
+              onToggleChordSymbols={handleToggleChords}
+              playheadSec={playheadSec}
+              isPlaying={isPlaying}
+              tempoBpm={tempoBpm}
+              keyFifths={keyFifths}
+              keyMode={keyMode}
+              onApplyKeySignature={onApplyKeySignature}
+              playbackRate={playbackRate}
+              tracks={tracks}
+              satbSoloVoice={satbSoloVoice}
+              satbMutedVoices={satbMutedVoices}
+              onTogglePlay={onTogglePlay}
+              onStopPlay={onStopPlay}
+              onSeek={onSeek}
+              isFocusMode={false}
+              onToggleFocusMode={onToggleFocusMode}
+              onPrintPdf={onPrintPdf}
+              isPrintingPdf={isPrintingPdf}
+              canPrintPdf={canPrintPdf}
+              printError={printError}
+              playbackSequence={playbackSequence}
+              referenceSheetSplit={referenceSheetSplit}
+              hideToolbar={true}
+              externalZoom={zoom}
+              externalFollowCursor={followCursor}
+              canEdit={canEditScore}
+              editMode={editMode}
+              selectedTarget={selectedTarget}
+              selectedMeasures={selectedMeasures}
+              selectionAnchorMeasure={selectionAnchorMeasure}
+              onSelectNoteTarget={(nextTarget) => {
+                if (!editMode && onMusicXmlChange) setEditMode(true);
+                selectedTargetRef.current = nextTarget;
+                setSelectedTarget(nextTarget);
+                lastEnteredTargetRef.current = null;
+                if (nextTarget && nextTarget.pitchMidi !== null) {
+                  lastEnteredMidiRef.current = nextTarget.pitchMidi;
+                }
+              }}
+              onSelectMeasures={(measures, anchor, focus) => {
+                if (!editMode && onMusicXmlChange) setEditMode(true);
+                setMeasureSelection(measures, anchor, focus);
+              }}
+              onClearAllSelection={() => {
+                clearSelectedHighlight();
+                selectedTargetRef.current = null;
+                setSelectedTarget(null);
+                setMeasureSelection([], null, null);
+              }}
+              scrollContainerExternalRef={scrollContainerRef}
+            />
+          ) : (
+            <ReferenceSplitLayout config={referenceSheetSplit} isFocusMode={isFocusMode}>
             <div
               ref={scrollContainerRef}
               tabIndex={-1}
@@ -5334,6 +5336,7 @@ export const SheetMusicViewer = memo(function SheetMusicViewer({
               </div>
             </div>
           </ReferenceSplitLayout>
+          )}
         </div>
       </div>
     </div>

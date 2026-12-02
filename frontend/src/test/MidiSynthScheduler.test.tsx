@@ -94,6 +94,7 @@ describe("MidiSynthesizer Background-Tab Burst Prevention & Compressor", () => {
   const origCaf = window.cancelAnimationFrame;
 
   beforeEach(() => {
+    vi.useFakeTimers();
     nowMs = 0;
     rafQueue = [];
     mockCtx = createMockAudioContext();
@@ -118,6 +119,7 @@ describe("MidiSynthesizer Background-Tab Burst Prevention & Compressor", () => {
 
   afterEach(() => {
     synth.dispose();
+    vi.useRealTimers();
     (window as unknown as { AudioContext: unknown }).AudioContext = origAudioContext;
     window.requestAnimationFrame = origRaf;
     window.cancelAnimationFrame = origCaf;
@@ -127,6 +129,7 @@ describe("MidiSynthesizer Background-Tab Burst Prevention & Compressor", () => {
   function flushNextFrame(advanceMs: number) {
     nowMs += advanceMs;
     mockCtx.currentTime = nowMs / 1000;
+    vi.advanceTimersByTime(25);
     const cb = rafQueue.shift();
     if (cb) cb(nowMs);
   }
@@ -211,7 +214,7 @@ describe("MidiSynthesizer Background-Tab Burst Prevention & Compressor", () => {
     expect(triggerSpy).toHaveBeenCalledTimes(2);
   });
 
-  it("caps simultaneous voices per 5ms window at 8 to prevent burst overload", () => {
+  it("schedules 14 simultaneous chord/multi-staff voices intact without burst-window truncation", () => {
     const triggerSpy = vi.spyOn(synth, "triggerNote");
     const notes = Array.from({ length: 14 }, (_, idx) =>
       makeNote(`burst_${idx}`, 60 + (idx % 12), 0.01),
@@ -231,7 +234,7 @@ describe("MidiSynthesizer Background-Tab Burst Prevention & Compressor", () => {
     });
 
     flushNextFrame(10);
-    expect(triggerSpy).toHaveBeenCalledTimes(8);
+    expect(triggerSpy).toHaveBeenCalledTimes(14);
   });
 
   it("synchronizes scheduler cursor on visibilitychange without restarting or altering tempo", () => {
