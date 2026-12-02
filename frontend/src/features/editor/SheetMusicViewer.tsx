@@ -460,6 +460,12 @@ export const SheetMusicViewer = memo(function SheetMusicViewer({
   const [copiedMeasureXml, setCopiedMeasureXml] = useState<string | null>(null);
   const musicxmlRef = useRef(musicxml);
   musicxmlRef.current = musicxml;
+  const chordsRef = useRef(chords);
+  chordsRef.current = chords;
+  const notesRef = useRef(notes);
+  notesRef.current = notes;
+  const skipAutoChordInferRef = useRef(skipAutoChordInfer);
+  skipAutoChordInferRef.current = skipAutoChordInfer;
 
   const setMeasureSelection = useCallback(
     (measures: number[], anchor: number | null, focus?: number | null) => {
@@ -600,12 +606,19 @@ export const SheetMusicViewer = memo(function SheetMusicViewer({
   }
   const measureDragSessionRef = useRef<MeasureMarqueeSession | null>(null);
   const dragSessionRef = useRef<DragSession | null>(null);
+  const hoveredNoteRef = useRef<{ el: Element; origFilter: string; origCursor: string } | null>(null);
+  const alphaTabNoteSelectorRef = useRef<((measureNumber: number) => XmlNoteTarget | null) | null>(null);
   const suppressNextClickRef = useRef(false);
   const activePreviewPitchRef = useRef<number | null>(null);
   const [dragTooltip, setDragTooltip] = useState<{
     text: string;
     x: number;
     y: number;
+  } | null>(null);
+  const [selectedDragAffordance, setSelectedDragAffordance] = useState<{
+    x: number;
+    y: number;
+    label: string;
   } | null>(null);
 
   useEffect(() => {
@@ -721,10 +734,18 @@ export const SheetMusicViewer = memo(function SheetMusicViewer({
     }
   }, [musicxml, setMeasureSelection]);
 
+  const cachedXmlForInfo = authoritativeXml ?? resolvedXml ?? musicxml ?? "";
+  const noteInfo = useMemo(
+    () => (selectedTarget && cachedXmlForInfo ? getXmlNoteInfo(cachedXmlForInfo, selectedTarget) : null),
+    [cachedXmlForInfo, selectedTarget],
+  );
+  const chordSiblings = useMemo(
+    () => (selectedTarget && cachedXmlForInfo ? getChordSiblingTargets(cachedXmlForInfo, selectedTarget) : []),
+    [cachedXmlForInfo, selectedTarget],
+  );
+
   useEffect(() => {
     if (!onSelectionStatusChange) return;
-    const xmlForInfo = authoritativeXml ?? resolvedXml ?? musicxml ?? "";
-    const noteInfo = selectedTarget && xmlForInfo ? getXmlNoteInfo(xmlForInfo, selectedTarget) : null;
     const text = formatNotationSelectionReadout({
       selectedTarget,
       selectedMeasureNumber,
@@ -739,14 +760,32 @@ export const SheetMusicViewer = memo(function SheetMusicViewer({
     selectedTarget,
     selectedMeasureNumber,
     selectedMeasures,
-    authoritativeXml,
-    resolvedXml,
-    musicxml,
+    noteInfo,
     activeDuration,
     activeDotted,
     keyFifths,
     activeTupletActual,
   ]);
+
+  useEffect(() => {
+    if (engine !== "osmd" || isRendering || !selectedTarget || selectedTarget.pitchMidi === null || (!noteInputMode && !editMode)) {
+      setSelectedDragAffordance(null);
+      return;
+    }
+    const matched = findRenderedHitboxForTarget(selectedTarget);
+    const scEl = scrollContainerRef.current;
+    if (!matched || !scEl) {
+      setSelectedDragAffordance(null);
+      return;
+    }
+    const scRect = scEl.getBoundingClientRect();
+    const noteRect = matched.el.getBoundingClientRect();
+    setSelectedDragAffordance({
+      x: Math.max(4, noteRect.left - scRect.left + scEl.scrollLeft + 10),
+      y: Math.max(4, noteRect.top - scRect.top + scEl.scrollTop - 26),
+      label: "Drag ↕ to change pitch",
+    });
+  }, [engine, isRendering, selectedTarget, noteInputMode, editMode]);
 
   const [playheadRect, setPlayheadRect] = useState<PlayheadRect>({
     visible: false,
@@ -900,6 +939,10 @@ export const SheetMusicViewer = memo(function SheetMusicViewer({
     }
     for (const host of selectedHostElsRef.current) {
       host.removeAttribute("data-selected-notehead");
+      if (host instanceof HTMLElement || host instanceof SVGElement) {
+        (host as SVGElement).style.filter = "";
+        (host as SVGElement).style.cursor = "";
+      }
     }
     selectedSvgRef.current = [];
     selectedHostElsRef.current = [];
@@ -909,6 +952,10 @@ export const SheetMusicViewer = memo(function SheetMusicViewer({
     clearSelectedHighlight();
     for (const node of nodes) {
       node.setAttribute("data-selected-notehead", "true");
+      if (node instanceof HTMLElement || node instanceof SVGElement) {
+        (node as SVGElement).style.filter = "drop-shadow(0 0 4px rgba(124, 58, 237, 0.55))";
+        (node as SVGElement).style.cursor = "grab";
+      }
       selectedHostElsRef.current.push(node);
       const els = Array.from(node.querySelectorAll("path, ellipse"));
       const targets = els.length > 0 ? els : [node];
@@ -1189,7 +1236,7 @@ export const SheetMusicViewer = memo(function SheetMusicViewer({
         const activeSeg = findSegmentAtSec(timeline.segments, sec);
         const matchingMeasureRect = activeSeg
           ? measureRectByNumberRef.current.get(activeSeg.measureNumber) ??
-            measureRectsRef.current.find((r) => r.measureIndex === activeSeg.measureIndex)
+          measureRectsRef.current.find((r) => r.measureIndex === activeSeg.measureIndex)
           : undefined;
         const ev0InActiveMeasure =
           !activeSeg ||
@@ -1262,7 +1309,7 @@ export const SheetMusicViewer = memo(function SheetMusicViewer({
         const activeSeg = findSegmentAtSec(timeline.segments, sec);
         const matchingMeasureRect = activeSeg
           ? measureRectByNumberRef.current.get(activeSeg.measureNumber) ??
-            measureRectsRef.current.find((r) => r.measureIndex === activeSeg.measureIndex)
+          measureRectsRef.current.find((r) => r.measureIndex === activeSeg.measureIndex)
           : undefined;
         if (matchingMeasureRect && sec > 0.01) {
           const segDur = Math.max(0.01, activeSeg!.secEnd - activeSeg!.secStart);
@@ -2359,8 +2406,8 @@ export const SheetMusicViewer = memo(function SheetMusicViewer({
         const containerEl = containerRef.current;
 
         const enrichedXml = effectiveShowChords
-          ? injectChordsIntoMusicXml(displayXml, chords, notes, tempoBpm, {
-            skipAutoInfer: skipAutoChordInfer,
+          ? injectChordsIntoMusicXml(displayXml, chordsRef.current, notesRef.current, tempoBpm, {
+            skipAutoInfer: skipAutoChordInferRef.current,
           })
           : displayXml;
 
@@ -2447,7 +2494,18 @@ export const SheetMusicViewer = memo(function SheetMusicViewer({
       clearNoteheadHighlights();
       clearSelectedHighlight();
     };
-  }, [engine, musicxml, scoreTitle, zoom, effectiveShowChords, chords, notes, tempoBpm, skipAutoChordInfer, disposeOsmdInstance]);
+  }, [
+    engine,
+    musicxml,
+    scoreTitle,
+    zoom,
+    effectiveShowChords,
+    effectiveShowChords ? chords : null,
+    effectiveShowChords ? notes : null,
+    tempoBpm,
+    effectiveShowChords ? skipAutoChordInfer : false,
+    disposeOsmdInstance,
+  ]);
 
   // Clean up OSMD instance and listeners on unmount
   useEffect(() => {
@@ -3510,7 +3568,7 @@ export const SheetMusicViewer = memo(function SheetMusicViewer({
 
       if (lower === "n") {
         e.preventDefault();
-        setNoteInputMode((v) => !v);
+        toggleNoteInputMode();
         return;
       }
       if (e.key in shortcutDurMap) {
@@ -3606,6 +3664,11 @@ export const SheetMusicViewer = memo(function SheetMusicViewer({
         return;
       }
       if (e.key === "Escape") {
+        if (dragSessionRef.current) {
+          e.preventDefault();
+          cleanupDragVisuals(dragSessionRef.current);
+          return;
+        }
         if (noteInputMode) {
           e.preventDefault();
           setNoteInputMode(false);
@@ -3726,7 +3789,11 @@ export const SheetMusicViewer = memo(function SheetMusicViewer({
     (session: DragSession | null) => {
       if (session) {
         session.noteEl.style.transform = "";
-        session.noteEl.style.cursor = "";
+        session.noteEl.style.cursor = "grab";
+      }
+      if (scrollContainerRef.current) {
+        scrollContainerRef.current.style.cursor = "";
+        scrollContainerRef.current.style.userSelect = "";
       }
       stopPreviewAudio();
       setDragTooltip(null);
@@ -3734,6 +3801,49 @@ export const SheetMusicViewer = memo(function SheetMusicViewer({
     },
     [stopPreviewAudio],
   );
+
+  const toggleNoteInputMode = useCallback(() => {
+    setNoteInputMode((prev) => {
+      const next = !prev;
+      if (next) {
+        setEditMode(true);
+        if (!selectedTargetRef.current) {
+          const targetMeasure =
+            selectedMeasureNumberRef.current ??
+            (() => {
+              const sec = playheadSecRef.current;
+              const seg =
+                timelineRef.current.segments.find((s) => sec >= s.secStart && sec < s.secEnd) ??
+                timelineRef.current.segments[0];
+              return seg?.measureNumber ?? 1;
+            })();
+          const candidate = renderedNoteHitboxesRef.current.find(
+            (hb) => hb.target.measureNumber === targetMeasure && !hb.isRest,
+          );
+          if (candidate) {
+            applySelectedHighlight(candidate.el);
+            selectedTargetRef.current = candidate.target;
+            setSelectedTarget(candidate.target);
+            if (candidate.target.pitchMidi !== null) {
+              lastEnteredMidiRef.current = candidate.target.pitchMidi;
+            }
+            setMeasureSelection([], null, null);
+          } else if (alphaTabNoteSelectorRef.current) {
+            const atTarget = alphaTabNoteSelectorRef.current(targetMeasure);
+            if (atTarget) {
+              selectedTargetRef.current = atTarget;
+              setSelectedTarget(atTarget);
+              if (atTarget.pitchMidi !== null) {
+                lastEnteredMidiRef.current = atTarget.pitchMidi;
+              }
+              setMeasureSelection([], null, null);
+            }
+          }
+        }
+      }
+      return next;
+    });
+  }, [setMeasureSelection]);
 
   useEffect(() => {
     return () => {
@@ -4028,17 +4138,62 @@ export const SheetMusicViewer = memo(function SheetMusicViewer({
     }
 
     const session = dragSessionRef.current;
-    if (!session || session.pointerId !== e.pointerId) return;
+    if (!session) {
+      // Lightweight hover affordance without React state churn
+      const prevHover = hoveredNoteRef.current;
+      const hoverHit = onMusicXmlChange && !isPlaying ? resolveNoteTargetAtEvent(e) : null;
+      const nextEl = hoverHit && !hoverHit.isChordGroup && hoverHit.target.pitchMidi !== null ? hoverHit.el : null;
+      if (prevHover && prevHover.el !== nextEl) {
+        prevHover.el.removeAttribute("data-hovered-notehead");
+        if (prevHover.el instanceof HTMLElement || prevHover.el instanceof SVGElement) {
+          const isSelected = prevHover.el.getAttribute("data-selected-notehead") === "true";
+          (prevHover.el as SVGElement).style.filter = isSelected
+            ? "drop-shadow(0 0 4px rgba(124, 58, 237, 0.55))"
+            : prevHover.origFilter;
+          (prevHover.el as SVGElement).style.cursor = isSelected ? "grab" : prevHover.origCursor;
+        }
+        hoveredNoteRef.current = null;
+      }
+      if (nextEl && (!prevHover || prevHover.el !== nextEl)) {
+        const origFilter =
+          nextEl instanceof HTMLElement || nextEl instanceof SVGElement
+            ? (nextEl as SVGElement).style.filter
+            : "";
+        const origCursor =
+          nextEl instanceof HTMLElement || nextEl instanceof SVGElement
+            ? (nextEl as SVGElement).style.cursor
+            : "";
+        nextEl.setAttribute("data-hovered-notehead", "true");
+        if (nextEl instanceof HTMLElement || nextEl instanceof SVGElement) {
+          const isSelected = nextEl.getAttribute("data-selected-notehead") === "true";
+          (nextEl as SVGElement).style.filter = "drop-shadow(0 0 4px rgba(124, 58, 237, 0.55))";
+          (nextEl as SVGElement).style.cursor = isSelected || noteInputMode ? "grab" : "ns-resize";
+        }
+        hoveredNoteRef.current = { el: nextEl, origFilter, origCursor };
+      }
+      if (scrollContainerRef.current) {
+        const isSelected = nextEl?.getAttribute("data-selected-notehead") === "true";
+        scrollContainerRef.current.style.cursor = nextEl
+          ? isSelected || noteInputMode
+            ? "grab"
+            : "ns-resize"
+          : "";
+      }
+      return;
+    }
+    if (session.pointerId !== e.pointerId) return;
 
     const deltaY = session.startClientY - e.clientY;
     if (!Number.isFinite(deltaY)) return;
     if (!session.moved && Math.abs(deltaY) < 4) return;
+    const justStartedMoving = !session.moved;
     session.moved = true;
     e.preventDefault();
 
     const stepPx = Math.max(3, session.lineSpacingPx / 2);
     const stepDelta = Math.round(deltaY / stepPx);
-    if (stepDelta !== session.stepDelta) {
+    const stepChanged = stepDelta !== session.stepDelta;
+    if (stepChanged) {
       const nextPitch = computeDiatonicDragPitch(
         {
           step: session.originInfo.step!,
@@ -4064,17 +4219,23 @@ export const SheetMusicViewer = memo(function SheetMusicViewer({
 
     const visualDy = -session.stepDelta * stepPx;
     session.noteEl.style.transform = `translateY(${visualDy}px)`;
-    session.noteEl.style.cursor = "ns-resize";
+    session.noteEl.style.cursor = "grabbing";
+    if (scrollContainerRef.current) {
+      scrollContainerRef.current.style.cursor = "grabbing";
+      scrollContainerRef.current.style.userSelect = "none";
+    }
 
-    const scRect = scrollContainerRef.current?.getBoundingClientRect();
-    const noteRect = session.noteEl.getBoundingClientRect();
-    const tooltipX = scRect ? noteRect.left - scRect.left + (scrollContainerRef.current?.scrollLeft ?? 0) + 8 : e.clientX;
-    const tooltipY = scRect ? Math.max(4, noteRect.top - scRect.top + (scrollContainerRef.current?.scrollTop ?? 0) - 28) : e.clientY - 28;
-    setDragTooltip({
-      text: `${session.originLabel} → ${session.previewPitch.label}`,
-      x: tooltipX,
-      y: tooltipY,
-    });
+    if (justStartedMoving || stepChanged) {
+      const scRect = scrollContainerRef.current?.getBoundingClientRect();
+      const noteRect = session.noteEl.getBoundingClientRect();
+      const tooltipX = scRect ? noteRect.left - scRect.left + (scrollContainerRef.current?.scrollLeft ?? 0) + 8 : e.clientX;
+      const tooltipY = scRect ? Math.max(4, noteRect.top - scRect.top + (scrollContainerRef.current?.scrollTop ?? 0) - 28) : e.clientY - 28;
+      setDragTooltip({
+        text: `${session.originLabel} → ${session.previewPitch.label}`,
+        x: tooltipX,
+        y: tooltipY,
+      });
+    }
   };
 
   const handleScorePointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
@@ -4648,18 +4809,13 @@ export const SheetMusicViewer = memo(function SheetMusicViewer({
     engine,
     onEngineChange: handleEngineChange,
     noteInputActive: noteInputMode,
-    onToggleNoteInput: onMusicXmlChange
-      ? () => {
-          if (!editMode) setEditMode(true);
-          setNoteInputMode((v) => !v);
-        }
-      : undefined,
+    onToggleNoteInput: onMusicXmlChange ? toggleNoteInputMode : undefined,
     onAddMeasure: onMusicXmlChange
       ? () => {
-          if (!editMode) setEditMode(true);
-          const nextXml = addMeasureToAllParts(activeXml, selectedTarget?.measureNumber);
-          if (nextXml) applyXmlEdit(nextXml);
-        }
+        if (!editMode) setEditMode(true);
+        const nextXml = addMeasureToAllParts(activeXml, selectedTarget?.measureNumber);
+        if (nextXml) applyXmlEdit(nextXml);
+      }
       : undefined,
     onAddChordSymbol: onMusicXmlChange ? () => openChordEditor() : undefined,
     onAddLyrics: onMusicXmlChange ? () => openLyricEditor() : undefined,
@@ -4670,30 +4826,30 @@ export const SheetMusicViewer = memo(function SheetMusicViewer({
     onApplyKeyChange: onApplyKeySignature,
     formatAvailable: Boolean(
       workspaceConfig?.onTimeSignatureChange ||
-        workspaceConfig?.onPickupChange ||
-        workspaceConfig?.onClefModeChange ||
-        onApplyKeySignature,
+      workspaceConfig?.onPickupChange ||
+      workspaceConfig?.onClefModeChange ||
+      onApplyKeySignature,
     ),
     midiSupported: midiController.webMidi.isSupported,
     midiConnected: midiController.webMidi.status === "connected",
     onToggleMidiConnection: onMusicXmlChange
       ? () => {
-          if (midiController.webMidi.status === "connected") {
-            midiController.disconnectMidi();
-          } else {
-            void midiController.webMidi.connect();
-          }
+        if (midiController.webMidi.status === "connected") {
+          midiController.disconnectMidi();
+        } else {
+          void midiController.webMidi.connect();
         }
+      }
       : undefined,
     micActive: midiController.micActive,
     onToggleMicInput: onMusicXmlChange
       ? () => {
-          if (midiController.micActive) {
-            midiController.stopMicInput(false);
-          } else {
-            void midiController.startMicInput();
-          }
+        if (midiController.micActive) {
+          midiController.stopMicInput(false);
+        } else {
+          void midiController.startMicInput();
         }
+      }
       : undefined,
     hasMetronome: midiController.hasMetronomeControls,
     metronomeEnabled: Boolean(midiController.metronomeSettings?.enabled),
@@ -4713,9 +4869,6 @@ export const SheetMusicViewer = memo(function SheetMusicViewer({
     );
   }
 
-  const noteInfo = selectedTarget && activeXml ? getXmlNoteInfo(activeXml, selectedTarget) : null;
-  const chordSiblings =
-    selectedTarget && activeXml ? getChordSiblingTargets(activeXml, selectedTarget) : [];
   const focusedMeasureNum = selectedTarget?.measureNumber ?? selectedMeasureNumber;
   const activeMeasureInfo =
     focusedMeasureNum !== null && focusedMeasureNum !== undefined && effectiveScoreStructure
@@ -4904,7 +5057,7 @@ export const SheetMusicViewer = memo(function SheetMusicViewer({
           <NotationCommandPalette
             isPlaying={isPlaying}
             noteInputMode={noteInputMode}
-            onToggleNoteInputMode={() => setNoteInputMode((v) => !v)}
+            onToggleNoteInputMode={toggleNoteInputMode}
             restInputMode={restInputMode}
             autoDurationEnabled={autoDurationEnabled}
             activeTupletActual={activeTupletActual}
@@ -5103,9 +5256,25 @@ export const SheetMusicViewer = memo(function SheetMusicViewer({
               externalFollowCursor={followCursor}
               canEdit={canEditScore}
               editMode={editMode}
+              noteInputMode={noteInputMode}
               selectedTarget={selectedTarget}
               selectedMeasures={selectedMeasures}
               selectionAnchorMeasure={selectionAnchorMeasure}
+              onCommitNotePitch={(target, pitch) => {
+                const currentXml = authoritativeXmlRef.current ?? resolvedXmlRef.current ?? musicxml;
+                if (!currentXml) return;
+                const res = setXmlNotePitch(currentXml, target, {
+                  step: pitch.step,
+                  octave: pitch.octave,
+                  alter: pitch.alter ?? 0,
+                });
+                if (res) {
+                  applyXmlEdit(res.xml, res.nextTarget);
+                }
+              }}
+              onRegisterNoteSelector={(fn) => {
+                alphaTabNoteSelectorRef.current = fn;
+              }}
               onSelectNoteTarget={(nextTarget) => {
                 if (!editMode && onMusicXmlChange) setEditMode(true);
                 selectedTargetRef.current = nextTarget;
@@ -5129,213 +5298,222 @@ export const SheetMusicViewer = memo(function SheetMusicViewer({
             />
           ) : (
             <ReferenceSplitLayout config={referenceSheetSplit} isFocusMode={isFocusMode}>
-            <div
-              ref={scrollContainerRef}
-              tabIndex={-1}
-              data-testid="sheet-music-scroll-container"
-              data-editable={onMusicXmlChange ? "true" : "false"}
-              onClick={handleScoreClick}
-              onDoubleClick={handleScoreDoubleClick}
-              onPointerDown={handleScorePointerDown}
-              onPointerMove={handleScorePointerMove}
-              onPointerUp={handleScorePointerUp}
-              onPointerCancel={handleScorePointerCancel}
-              onLostPointerCapture={handleScorePointerCancel}
-              onWheel={handleManualScrollSignal}
-              onTouchMove={handleManualScrollSignal}
-              onScroll={handleManualScrollSignal}
-              className={`relative w-full max-w-full overflow-auto rounded-xl border border-[#27273A] bg-[#F8FAFC] p-2 sm:p-4 touch-pan-x touch-pan-y focus:outline-none ${dragTooltip ? "select-none touch-none" : ""
-                } ${isFocusMode ? "flex-1 min-h-0" : "min-h-[280px] max-h-[560px]"
-                } ${onSeek || editMode ? "cursor-pointer" : ""}`}
-            >
-              {isRendering && (
-                <div className="absolute inset-0 flex items-center justify-center bg-black/20 text-xs text-zinc-700 z-30">
-                  Rendering notation...
-                </div>
-              )}
-              {dragTooltip && (
-                <div
-                  data-testid="staff-drag-pitch-tooltip"
-                  style={{ left: `${dragTooltip.x}px`, top: `${dragTooltip.y}px` }}
-                  className="pointer-events-none absolute z-40 rounded-md bg-violet-700 px-2 py-0.5 text-[11px] font-mono font-semibold text-white shadow-lg"
-                >
-                  {dragTooltip.text}
-                </div>
-              )}
-              <div className="relative min-w-[560px]">
-                <div ref={containerRef} />
-                {selectedMeasureRects.map((rect) => (
-                  <div
-                    key={`sel-measure-${rect.measureNumber}`}
-                    data-testid="selected-measure-highlight"
-                    data-measure-number={String(rect.measureNumber)}
-                    aria-label={`Selected Measure ${rect.measureNumber}`}
-                    style={{
-                      position: "absolute",
-                      left: `${rect.left}px`,
-                      top: `${rect.top}px`,
-                      width: `${rect.width}px`,
-                      height: `${rect.height}px`,
-                      backgroundColor: "rgba(124, 58, 237, 0.12)",
-                      border: "2px solid rgba(124, 58, 237, 0.72)",
-                      borderRadius: "6px",
-                      zIndex: 15,
-                      pointerEvents: "none",
-                    }}
-                  />
-                ))}
-                {marqueeRect && (
-                  <div
-                    data-testid="measure-marquee-box"
-                    style={{
-                      position: "absolute",
-                      left: `${marqueeRect.left}px`,
-                      top: `${marqueeRect.top}px`,
-                      width: `${marqueeRect.width}px`,
-                      height: `${marqueeRect.height}px`,
-                      backgroundColor: "rgba(124, 58, 237, 0.08)",
-                      border: "1.5px dashed rgba(124, 58, 237, 0.85)",
-                      borderRadius: "4px",
-                      zIndex: 16,
-                      pointerEvents: "none",
-                    }}
-                  />
-                )}
-                {playheadRect.visible && (
-                  <div
-                    data-testid="sheet-music-playhead"
-                    style={{
-                      position: "absolute",
-                      left: `${playheadRect.left}px`,
-                      top: `${playheadRect.top}px`,
-                      height: `${playheadRect.height}px`,
-                      width: "3px",
-                      backgroundColor: "#3b82f6",
-                      boxShadow: "0 0 8px rgba(59, 130, 246, 0.75)",
-                      zIndex: 20,
-                      pointerEvents: "none",
-                    }}
-                  />
-                )}
-                {inlineChordSession && (
-                  <InlineScoreTextEditor
-                    mode="chord"
-                    anchor={inlineChordSession.anchor}
-                    targetKey={`chord-${inlineChordSession.measureNumber}-${inlineChordSession.onsetWhole}`}
-                    value={inlineChordSession.draft}
-                    positionLabel={`m.${inlineChordSession.measureNumber}`}
-                    errorMessage={inlineChordSession.error}
-                    containerWidth={scrollContainerRef.current?.clientWidth || 760}
-                    hasExistingValue={inlineChordSession.hasExisting}
-                    onChange={(val) =>
-                      setInlineChordSession((prev) => (prev ? { ...prev, draft: val, error: null } : prev))
-                    }
-                    onCommitAndClose={() => handleCommitChord("close")}
-                    onCommitAndAdvance={(trigger) =>
-                      handleCommitChord(trigger === "space" ? "space" : "tab")
-                    }
-                    onDelete={handleDeleteInlineChord}
-                    onCancel={() => {
-                      setInlineChordSession(null);
-                      restoreScoreContainerFocus();
-                    }}
-                  />
-                )}
-                {inlineLyricSession && (
-                  <InlineScoreTextEditor
-                    mode="lyric"
-                    anchor={inlineLyricSession.anchor}
-                    targetKey={`lyric-${inlineLyricSession.target.measureNumber}-${inlineLyricSession.target.onsetWhole}-${inlineLyricSession.target.staffNumber ?? 1}`}
-                    value={inlineLyricSession.draft}
-                    verse={inlineLyricSession.verse}
-                    inWord={inlineLyricSession.inWord}
-                    positionLabel={`m.${inlineLyricSession.target.measureNumber}`}
-                    errorMessage={inlineLyricSession.error}
-                    containerWidth={scrollContainerRef.current?.clientWidth || 760}
-                    hasExistingValue={inlineLyricSession.hasExisting}
-                    onChange={(val) =>
-                      setInlineLyricSession((prev) => (prev ? { ...prev, draft: val, error: null } : prev))
-                    }
-                    onVerseChange={handleVerseChange}
-                    onCommitAndClose={handleCommitLyricClose}
-                    onCommitAndAdvance={handleAdvanceLyric}
-                    onDelete={handleDeleteInlineLyric}
-                    onCancel={() => {
-                      setInlineLyricSession(null);
-                      restoreScoreContainerFocus();
-                    }}
-                  />
-                )}
-                {inlineTempoSession && (
-                  <div
-                    data-testid="inline-tempo-editor"
-                    data-inline-score-editor="true"
-                    onClick={(e) => e.stopPropagation()}
-                    onDoubleClick={(e) => e.stopPropagation()}
-                    onPointerDown={(e) => e.stopPropagation()}
-                    style={{
-                      position: "absolute",
-                      left: `${inlineTempoSession.anchor.left}px`,
-                      top: `${inlineTempoSession.anchor.top}px`,
-                      zIndex: 45,
-                    }}
-                    className="flex items-center gap-1.5 rounded-lg border border-violet-500/70 bg-white px-2 py-1 text-xs shadow-xl dark:border-violet-400/60 dark:bg-[#11111B] dark:text-[#F5F3FF]"
-                  >
-                    <span className="font-semibold text-stone-700 dark:text-[#C4C4D4]">♩ =</span>
-                    <input
-                      type="number"
-                      data-testid="inline-tempo-input"
-                      aria-label="Edit score tempo BPM"
-                      autoFocus
-                      min={MIN_TEMPO_BPM}
-                      max={MAX_TEMPO_BPM}
-                      value={inlineTempoSession.draft}
-                      onFocus={(e) => e.currentTarget.select()}
-                      onChange={(e) =>
-                        setInlineTempoSession((prev) =>
-                          prev ? { ...prev, draft: e.target.value, error: null } : prev,
-                        )
-                      }
-                      onBlur={commitInlineTempo}
-                      onKeyDown={(e) => {
-                        if (e.key === "Enter") {
-                          e.preventDefault();
-                          commitInlineTempo();
-                        } else if (e.key === "Escape") {
-                          e.preventDefault();
-                          setInlineTempoSession(null);
-                          restoreScoreContainerFocus();
-                        } else if (e.key === "ArrowUp" || e.key === "ArrowDown") {
-                          e.preventDefault();
-                          const delta = (e.key === "ArrowUp" ? 1 : -1) * (e.shiftKey ? 5 : 1);
-                          setInlineTempoSession((prev) => {
-                            if (!prev) return prev;
-                            const base = parseTempoInput(prev.draft) ?? prev.initialBpm;
-                            const nextBpm = clampTempoBpm(base + delta, prev.initialBpm);
-                            return { ...prev, draft: String(nextBpm) };
-                          });
-                        }
-                      }}
-                      onWheel={(e) => {
-                        if (document.activeElement === e.currentTarget) {
-                          e.preventDefault();
-                          const delta = e.deltaY < 0 ? 1 : -1;
-                          setInlineTempoSession((prev) => {
-                            if (!prev) return prev;
-                            const base = parseTempoInput(prev.draft) ?? prev.initialBpm;
-                            const nextBpm = clampTempoBpm(base + delta, prev.initialBpm);
-                            return { ...prev, draft: String(nextBpm) };
-                          });
-                        }
-                      }}
-                      className="h-6 w-14 rounded border border-stone-300 bg-white px-1 font-mono text-xs text-stone-900 focus:outline-none focus:ring-2 focus:ring-violet-500/40 dark:border-[#27273A] dark:bg-[#09090F] dark:text-[#F5F3FF]"
-                    />
-                    <span className="text-[10px] text-stone-500 dark:text-[#A1A1AA]">BPM</span>
+              <div
+                ref={scrollContainerRef}
+                tabIndex={-1}
+                data-testid="sheet-music-scroll-container"
+                data-editable={onMusicXmlChange ? "true" : "false"}
+                onClick={handleScoreClick}
+                onDoubleClick={handleScoreDoubleClick}
+                onPointerDown={handleScorePointerDown}
+                onPointerMove={handleScorePointerMove}
+                onPointerUp={handleScorePointerUp}
+                onPointerCancel={handleScorePointerCancel}
+                onLostPointerCapture={handleScorePointerCancel}
+                onWheel={handleManualScrollSignal}
+                onTouchMove={handleManualScrollSignal}
+                onScroll={handleManualScrollSignal}
+                className={`relative w-full max-w-full overflow-auto rounded-xl border border-[#27273A] bg-[#F8FAFC] p-2 sm:p-4 touch-pan-x touch-pan-y focus:outline-none ${dragTooltip ? "select-none touch-none" : ""
+                  } ${isFocusMode ? "flex-1 min-h-0" : "min-h-[280px] max-h-[560px]"
+                  } ${onSeek || editMode ? "cursor-pointer" : ""}`}
+              >
+                {isRendering && (
+                  <div className="absolute inset-0 flex items-center justify-center bg-black/20 text-xs text-zinc-700 z-30">
+                    Rendering notation...
                   </div>
                 )}
+                {dragTooltip && (
+                  <div
+                    data-testid="staff-drag-pitch-tooltip"
+                    style={{ left: `${dragTooltip.x}px`, top: `${dragTooltip.y}px` }}
+                    className="pointer-events-none absolute z-40 rounded-md bg-violet-700 px-2 py-0.5 text-[11px] font-mono font-semibold text-white shadow-lg"
+                  >
+                    {dragTooltip.text}
+                  </div>
+                )}
+                {!dragTooltip && selectedDragAffordance && (
+                  <div
+                    data-testid="note-drag-affordance"
+                    style={{ left: `${selectedDragAffordance.x}px`, top: `${selectedDragAffordance.y}px` }}
+                    className="pointer-events-none absolute z-30 flex items-center gap-1 rounded-md border border-violet-300 bg-violet-600/95 px-2 py-0.5 text-[10px] font-medium text-white shadow-sm"
+                  >
+                    <span>{selectedDragAffordance.label}</span>
+                  </div>
+                )}
+                <div className="relative min-w-[560px]">
+                  <div ref={containerRef} />
+                  {selectedMeasureRects.map((rect) => (
+                    <div
+                      key={`sel-measure-${rect.measureNumber}`}
+                      data-testid="selected-measure-highlight"
+                      data-measure-number={String(rect.measureNumber)}
+                      aria-label={`Selected Measure ${rect.measureNumber}`}
+                      style={{
+                        position: "absolute",
+                        left: `${rect.left}px`,
+                        top: `${rect.top}px`,
+                        width: `${rect.width}px`,
+                        height: `${rect.height}px`,
+                        backgroundColor: "rgba(124, 58, 237, 0.12)",
+                        border: "2px solid rgba(124, 58, 237, 0.72)",
+                        borderRadius: "6px",
+                        zIndex: 15,
+                        pointerEvents: "none",
+                      }}
+                    />
+                  ))}
+                  {marqueeRect && (
+                    <div
+                      data-testid="measure-marquee-box"
+                      style={{
+                        position: "absolute",
+                        left: `${marqueeRect.left}px`,
+                        top: `${marqueeRect.top}px`,
+                        width: `${marqueeRect.width}px`,
+                        height: `${marqueeRect.height}px`,
+                        backgroundColor: "rgba(124, 58, 237, 0.08)",
+                        border: "1.5px dashed rgba(124, 58, 237, 0.85)",
+                        borderRadius: "4px",
+                        zIndex: 16,
+                        pointerEvents: "none",
+                      }}
+                    />
+                  )}
+                  {playheadRect.visible && (
+                    <div
+                      data-testid="sheet-music-playhead"
+                      style={{
+                        position: "absolute",
+                        left: `${playheadRect.left}px`,
+                        top: `${playheadRect.top}px`,
+                        height: `${playheadRect.height}px`,
+                        width: "3px",
+                        backgroundColor: "#3b82f6",
+                        boxShadow: "0 0 8px rgba(59, 130, 246, 0.75)",
+                        zIndex: 20,
+                        pointerEvents: "none",
+                      }}
+                    />
+                  )}
+                  {inlineChordSession && (
+                    <InlineScoreTextEditor
+                      mode="chord"
+                      anchor={inlineChordSession.anchor}
+                      targetKey={`chord-${inlineChordSession.measureNumber}-${inlineChordSession.onsetWhole}`}
+                      value={inlineChordSession.draft}
+                      positionLabel={`m.${inlineChordSession.measureNumber}`}
+                      errorMessage={inlineChordSession.error}
+                      containerWidth={scrollContainerRef.current?.clientWidth || 760}
+                      hasExistingValue={inlineChordSession.hasExisting}
+                      onChange={(val) =>
+                        setInlineChordSession((prev) => (prev ? { ...prev, draft: val, error: null } : prev))
+                      }
+                      onCommitAndClose={() => handleCommitChord("close")}
+                      onCommitAndAdvance={(trigger) =>
+                        handleCommitChord(trigger === "space" ? "space" : "tab")
+                      }
+                      onDelete={handleDeleteInlineChord}
+                      onCancel={() => {
+                        setInlineChordSession(null);
+                        restoreScoreContainerFocus();
+                      }}
+                    />
+                  )}
+                  {inlineLyricSession && (
+                    <InlineScoreTextEditor
+                      mode="lyric"
+                      anchor={inlineLyricSession.anchor}
+                      targetKey={`lyric-${inlineLyricSession.target.measureNumber}-${inlineLyricSession.target.onsetWhole}-${inlineLyricSession.target.staffNumber ?? 1}`}
+                      value={inlineLyricSession.draft}
+                      verse={inlineLyricSession.verse}
+                      inWord={inlineLyricSession.inWord}
+                      positionLabel={`m.${inlineLyricSession.target.measureNumber}`}
+                      errorMessage={inlineLyricSession.error}
+                      containerWidth={scrollContainerRef.current?.clientWidth || 760}
+                      hasExistingValue={inlineLyricSession.hasExisting}
+                      onChange={(val) =>
+                        setInlineLyricSession((prev) => (prev ? { ...prev, draft: val, error: null } : prev))
+                      }
+                      onVerseChange={handleVerseChange}
+                      onCommitAndClose={handleCommitLyricClose}
+                      onCommitAndAdvance={handleAdvanceLyric}
+                      onDelete={handleDeleteInlineLyric}
+                      onCancel={() => {
+                        setInlineLyricSession(null);
+                        restoreScoreContainerFocus();
+                      }}
+                    />
+                  )}
+                  {inlineTempoSession && (
+                    <div
+                      data-testid="inline-tempo-editor"
+                      data-inline-score-editor="true"
+                      onClick={(e) => e.stopPropagation()}
+                      onDoubleClick={(e) => e.stopPropagation()}
+                      onPointerDown={(e) => e.stopPropagation()}
+                      style={{
+                        position: "absolute",
+                        left: `${inlineTempoSession.anchor.left}px`,
+                        top: `${inlineTempoSession.anchor.top}px`,
+                        zIndex: 45,
+                      }}
+                      className="flex items-center gap-1.5 rounded-lg border border-violet-500/70 bg-white px-2 py-1 text-xs shadow-xl dark:border-violet-400/60 dark:bg-[#11111B] dark:text-[#F5F3FF]"
+                    >
+                      <span className="font-semibold text-stone-700 dark:text-[#C4C4D4]">♩ =</span>
+                      <input
+                        type="number"
+                        data-testid="inline-tempo-input"
+                        aria-label="Edit score tempo BPM"
+                        autoFocus
+                        min={MIN_TEMPO_BPM}
+                        max={MAX_TEMPO_BPM}
+                        value={inlineTempoSession.draft}
+                        onFocus={(e) => e.currentTarget.select()}
+                        onChange={(e) =>
+                          setInlineTempoSession((prev) =>
+                            prev ? { ...prev, draft: e.target.value, error: null } : prev,
+                          )
+                        }
+                        onBlur={commitInlineTempo}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter") {
+                            e.preventDefault();
+                            commitInlineTempo();
+                          } else if (e.key === "Escape") {
+                            e.preventDefault();
+                            setInlineTempoSession(null);
+                            restoreScoreContainerFocus();
+                          } else if (e.key === "ArrowUp" || e.key === "ArrowDown") {
+                            e.preventDefault();
+                            const delta = (e.key === "ArrowUp" ? 1 : -1) * (e.shiftKey ? 5 : 1);
+                            setInlineTempoSession((prev) => {
+                              if (!prev) return prev;
+                              const base = parseTempoInput(prev.draft) ?? prev.initialBpm;
+                              const nextBpm = clampTempoBpm(base + delta, prev.initialBpm);
+                              return { ...prev, draft: String(nextBpm) };
+                            });
+                          }
+                        }}
+                        onWheel={(e) => {
+                          if (document.activeElement === e.currentTarget) {
+                            e.preventDefault();
+                            const delta = e.deltaY < 0 ? 1 : -1;
+                            setInlineTempoSession((prev) => {
+                              if (!prev) return prev;
+                              const base = parseTempoInput(prev.draft) ?? prev.initialBpm;
+                              const nextBpm = clampTempoBpm(base + delta, prev.initialBpm);
+                              return { ...prev, draft: String(nextBpm) };
+                            });
+                          }
+                        }}
+                        className="h-6 w-14 rounded border border-stone-300 bg-white px-1 font-mono text-xs text-stone-900 focus:outline-none focus:ring-2 focus:ring-violet-500/40 dark:border-[#27273A] dark:bg-[#09090F] dark:text-[#F5F3FF]"
+                      />
+                      <span className="text-[10px] text-stone-500 dark:text-[#A1A1AA]">BPM</span>
+                    </div>
+                  )}
+                </div>
               </div>
-            </div>
-          </ReferenceSplitLayout>
+            </ReferenceSplitLayout>
           )}
         </div>
       </div>

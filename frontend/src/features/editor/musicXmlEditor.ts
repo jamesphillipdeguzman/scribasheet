@@ -211,6 +211,45 @@ function parseXmlDoc(xmlStr: string): Document | null {
   return doc.querySelector("parsererror") ? null : doc;
 }
 
+interface ReadOnlyXmlCacheEntry {
+  doc: Document;
+  measureNumbers: number[] | null;
+  noteInfoByKey: Map<string, XmlNoteInfo | null>;
+  chordSiblingsByKey: Map<string, XmlNoteTarget[]>;
+}
+
+const READONLY_XML_CACHE_LIMIT = 6;
+const readOnlyXmlCache = new Map<string, ReadOnlyXmlCacheEntry>();
+
+function buildXmlTargetCacheKey(target: XmlNoteTarget): string {
+  return `${target.partIndex}:${target.measureNumber}:${target.onsetWhole.toFixed(4)}:${target.pitchMidi ?? "rest"}:${target.staffNumber ?? ""}:${target.voice ?? ""}:${target.noteIndex ?? ""}:${target.noteId ?? ""}`;
+}
+
+function getReadOnlyXmlCache(xmlStr: string): ReadOnlyXmlCacheEntry | null {
+  if (!xmlStr) return null;
+  const existing = readOnlyXmlCache.get(xmlStr);
+  if (existing) {
+    // Refresh LRU order
+    readOnlyXmlCache.delete(xmlStr);
+    readOnlyXmlCache.set(xmlStr, existing);
+    return existing;
+  }
+  const doc = parseXmlDoc(xmlStr);
+  if (!doc) return null;
+  const entry: ReadOnlyXmlCacheEntry = {
+    doc,
+    measureNumbers: null,
+    noteInfoByKey: new Map(),
+    chordSiblingsByKey: new Map(),
+  };
+  readOnlyXmlCache.set(xmlStr, entry);
+  if (readOnlyXmlCache.size > READONLY_XML_CACHE_LIMIT) {
+    const oldestKey = readOnlyXmlCache.keys().next().value;
+    if (oldestKey !== undefined) readOnlyXmlCache.delete(oldestKey);
+  }
+  return entry;
+}
+
 function serializeXmlDoc(doc: Document): string {
   const raw = new XMLSerializer().serializeToString(doc);
   return prepareDisplayMusicXml(raw, true);
@@ -466,10 +505,17 @@ function findNextPitchedNoteInStream(
 }
 
 export function getXmlNoteInfo(xmlStr: string, target: XmlNoteTarget): XmlNoteInfo | null {
-  const doc = parseXmlDoc(xmlStr);
-  if (!doc) return null;
-  const found = findTargetNoteElement(doc, target);
-  if (!found) return null;
+  const cache = getReadOnlyXmlCache(xmlStr);
+  if (!cache) return null;
+  const key = buildXmlTargetCacheKey(target);
+  if (cache.noteInfoByKey.has(key)) {
+    return cache.noteInfoByKey.get(key) ?? null;
+  }
+  const found = findTargetNoteElement(cache.doc, target);
+  if (!found) {
+    cache.noteInfoByKey.set(key, null);
+    return null;
+  }
 
   const { noteEl, partEl, measureIdx, fifths, staffNumber, voice } = found;
   const rawType = (noteEl.getElementsByTagName("type")[0]?.textContent || "").trim().toLowerCase();
@@ -550,7 +596,7 @@ export function getXmlNoteInfo(xmlStr: string, target: XmlNoteTarget): XmlNoteIn
       ? Math.max(0, Math.min(127, (octave + 1) * 12 + (STEP_TO_PC[step] ?? 0) + alter))
       : null;
 
-  return {
+  const info: XmlNoteInfo = {
     durationType,
     dotted,
     accidental,
@@ -573,6 +619,8 @@ export function getXmlNoteInfo(xmlStr: string, target: XmlNoteTarget): XmlNoteIn
     octave,
     pitchMidi,
   };
+  cache.noteInfoByKey.set(key, info);
+  return info;
 }
 
 function alterToAccidentalName(alter: number): XmlAccidentalType {
@@ -848,10 +896,16 @@ export function getChordSiblingTargets(
   xmlStr: string,
   target: XmlNoteTarget,
 ): XmlNoteTarget[] {
-  const doc = parseXmlDoc(xmlStr);
-  if (!doc) return [];
-  const found = findTargetNoteElement(doc, target);
-  if (!found) return [];
+  const cache = getReadOnlyXmlCache(xmlStr);
+  if (!cache) return [];
+  const key = buildXmlTargetCacheKey(target);
+  const cached = cache.chordSiblingsByKey.get(key);
+  if (cached) return [...cached];
+  const found = findTargetNoteElement(cache.doc, target);
+  if (!found) {
+    cache.chordSiblingsByKey.set(key, []);
+    return [];
+  }
 
   const group = getTargetChordGroup(found.measureEl, found.noteEl);
   const mNotes = Array.from(found.measureEl.children).filter(
@@ -883,7 +937,8 @@ export function getChordSiblingTargets(
   siblings.sort(
     (a, b) => (a.pitchMidi ?? -1) - (b.pitchMidi ?? -1) || (a.noteIndex ?? 0) - (b.noteIndex ?? 0),
   );
-  return siblings;
+  cache.chordSiblingsByKey.set(key, siblings);
+  return [...siblings];
 }
 
 /**
@@ -3820,11 +3875,17 @@ export function pasteMeasureMusicalClipboard(
 }
 
 export function getMusicXmlMeasureNumbers(xmlStr: string): number[] {
-  const doc = parseXmlDoc(xmlStr);
-  if (!doc) return [];
-  const partEl = doc.getElementsByTagName("part")[0];
-  if (!partEl) return [];
-  return Array.from(partEl.getElementsByTagName("measure")).map((m, idx) => getMeasureNumber(m, idx));
+  const cache = getReadOnlyXmlCache(xmlStr);
+  if (!cache) return [];
+  if (cache.measureNumbers) return cache.measureNumbers;
+  const partEl = cache.doc.getElementsByTagName("part")[0];
+  if (!partEl) {
+    cache.measureNumbers = [];
+    return [];
+  }
+  const nums = Array.from(partEl.getElementsByTagName("measure")).map((m, idx) => getMeasureNumber(m, idx));
+  cache.measureNumbers = nums;
+  return nums;
 }
 
 export function clampMeasureNumberToXml(xmlStr: string, measureNumber: number | null): number | null {

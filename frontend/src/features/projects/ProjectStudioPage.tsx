@@ -558,7 +558,7 @@ export function ProjectStudioPage() {
         if (res.status === "no_recoverable_notes" || !res.score || !res.score.musicxml) {
           setRecoveryNoNotesMessage(
             res.message ||
-              "No recoverable note events were found in this project. You can create a blank score instead, or re-run transcription.",
+            "No recoverable note events were found in this project. You can create a blank score instead, or re-run transcription.",
           );
           return;
         }
@@ -787,6 +787,23 @@ export function ProjectStudioPage() {
   }, [saveStatus]);
 
   const scoreEditGenRef = useRef(0);
+  const scoreDataRef = useRef(scoreData);
+  scoreDataRef.current = scoreData;
+  const pendingXmlSyncRef = useRef<{
+    xml: string;
+    meta?: { chordsModified?: boolean; lyricsModified?: boolean };
+    gen: number;
+    timerId: number;
+  } | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (pendingXmlSyncRef.current) {
+        window.clearTimeout(pendingXmlSyncRef.current.timerId);
+        pendingXmlSyncRef.current = null;
+      }
+    };
+  }, []);
 
   const persistScore = useCallback(
     async (dataToSave: ScoreData, versionToSave: number, xmlOverride?: string | null) => {
@@ -829,6 +846,10 @@ export function ProjectStudioPage() {
 
   const handleUndo = useCallback(() => {
     if (undoStack.length === 0 || !scoreData) return;
+    if (pendingXmlSyncRef.current) {
+      window.clearTimeout(pendingXmlSyncRef.current.timerId);
+      pendingXmlSyncRef.current = null;
+    }
     scoreEditGenRef.current += 1;
     const prev = undoStack[undoStack.length - 1];
     setUndoStack((s) => s.slice(0, -1));
@@ -845,6 +866,10 @@ export function ProjectStudioPage() {
 
   const handleRedo = useCallback(() => {
     if (redoStack.length === 0 || !scoreData) return;
+    if (pendingXmlSyncRef.current) {
+      window.clearTimeout(pendingXmlSyncRef.current.timerId);
+      pendingXmlSyncRef.current = null;
+    }
     scoreEditGenRef.current += 1;
     const next = redoStack[redoStack.length - 1];
     setRedoStack((r) => r.slice(0, -1));
@@ -893,53 +918,139 @@ export function ProjectStudioPage() {
     mutateScore((prev) => ({ ...prev, notes: newNotes }));
   };
 
-  const handleMusicXmlChange = (
-    nextXml: string,
-    meta?: { chordsModified?: boolean; lyricsModified?: boolean },
-  ) => {
-    if (!scoreData) return;
-    const structure = extractScoreStructure(nextXml, scoreData.time_signature);
-    const synced = musicXmlToScoreNotes(nextXml, scoreData.tracks, scoreData.tempo_bpm);
-    const extractedChords = extractChordsFromMusicXml(nextXml, scoreData.tempo_bpm);
-    const shouldSyncChords = Boolean(meta?.chordsModified || extractedChords.length > 0);
-    const prevLyrics = (scoreData.analysis?.lyrics as LyricsData | undefined) ?? null;
-    const extractedLyrics = extractLyricsDataFromMusicXml(nextXml, scoreData.tempo_bpm, prevLyrics);
-    const shouldSyncLyrics = Boolean(meta?.lyricsModified || extractedLyrics !== null);
-    const emptyLyrics: LyricsData = {
-      text: "",
-      segments: [],
-      language: prevLyrics?.language ?? null,
-      language_probability: prevLyrics?.language_probability ?? null,
-      source_used: prevLyrics?.source_used ?? "manual",
-      demucs_requested: prevLyrics?.demucs_requested ?? false,
-      demucs_fallback_used: prevLyrics?.demucs_fallback_used ?? false,
-      model_name: prevLyrics?.model_name ?? "manual",
-      device: prevLyrics?.device ?? "browser",
-      has_word_timestamps: false,
-      uncertain_segments: [],
-      alignment_uncertain_segments: [],
-      original_text: prevLyrics?.original_text ?? null,
-      processing_metadata: prevLyrics?.processing_metadata ?? {},
-      manually_edited: true,
-      updated_at: new Date().toISOString(),
-    };
+  const computeSyncedScoreFromXml = useCallback(
+    (
+      baseScore: ScoreData,
+      nextXml: string,
+      meta?: { chordsModified?: boolean; lyricsModified?: boolean },
+    ): ScoreData => {
+      const structure = extractScoreStructure(nextXml, baseScore.time_signature);
+      const synced = musicXmlToScoreNotes(nextXml, baseScore.tracks, baseScore.tempo_bpm);
+      const extractedChords = extractChordsFromMusicXml(nextXml, baseScore.tempo_bpm);
+      const shouldSyncChords = Boolean(meta?.chordsModified || extractedChords.length > 0);
+      const prevLyrics = (baseScore.analysis?.lyrics as LyricsData | undefined) ?? null;
+      const extractedLyrics = extractLyricsDataFromMusicXml(nextXml, baseScore.tempo_bpm, prevLyrics);
+      const shouldSyncLyrics = Boolean(meta?.lyricsModified || extractedLyrics !== null);
+      const emptyLyrics: LyricsData = {
+        text: "",
+        segments: [],
+        language: prevLyrics?.language ?? null,
+        language_probability: prevLyrics?.language_probability ?? null,
+        source_used: prevLyrics?.source_used ?? "manual",
+        demucs_requested: prevLyrics?.demucs_requested ?? false,
+        demucs_fallback_used: prevLyrics?.demucs_fallback_used ?? false,
+        model_name: prevLyrics?.model_name ?? "manual",
+        device: prevLyrics?.device ?? "browser",
+        has_word_timestamps: false,
+        uncertain_segments: [],
+        alignment_uncertain_segments: [],
+        original_text: prevLyrics?.original_text ?? null,
+        processing_metadata: prevLyrics?.processing_metadata ?? {},
+        manually_edited: true,
+        updated_at: new Date().toISOString(),
+      };
 
-    mutateScore(
-      (prev) => ({
-        ...prev,
-        time_signature: structure.baseTimeSignature || prev.time_signature,
+      return {
+        ...baseScore,
+        time_signature: structure.baseTimeSignature || baseScore.time_signature,
         notes: synced.notes,
         ...(shouldSyncChords ? { chords: extractedChords } : {}),
         duration_seconds: Math.max(synced.durationSeconds, 0.5),
         analysis: {
-          ...prev.analysis,
+          ...baseScore.analysis,
           structure,
           ...(meta?.chordsModified ? { chords_edited: true } : {}),
           ...(shouldSyncLyrics ? { lyrics: extractedLyrics ?? emptyLyrics } : {}),
         },
-      }),
-      nextXml,
-    );
+      };
+    },
+    [],
+  );
+
+  const flushPendingXmlSync = useCallback((): ScoreData | null => {
+    const pending = pendingXmlSyncRef.current;
+    if (!pending) return null;
+    window.clearTimeout(pending.timerId);
+    pendingXmlSyncRef.current = null;
+    const base = scoreDataRef.current;
+    if (!base || pending.gen !== scoreEditGenRef.current) return null;
+    const syncedScore = computeSyncedScoreFromXml(base, pending.xml, pending.meta);
+    scoreDataRef.current = syncedScore;
+    setScoreData(syncedScore);
+    return syncedScore;
+  }, [computeSyncedScoreFromXml]);
+
+  const handleMusicXmlChange = (
+    nextXml: string,
+    meta?: { chordsModified?: boolean; lyricsModified?: boolean },
+  ) => {
+    const currentScore = scoreDataRef.current;
+    if (!currentScore) return;
+
+    // Commit canonical MusicXML & Undo/Redo history immediately without blocking on full-score XML->notes derivation
+    scoreEditGenRef.current += 1;
+    const gen = scoreEditGenRef.current;
+    setUndoStack((s) => [...s.slice(-29), { scoreData: currentScore, musicxml }]);
+    setRedoStack([]);
+    setMusicxml(nextXml);
+    setSaveStatus("unsaved");
+
+    if (meta?.chordsModified || meta?.lyricsModified) {
+      const extractedChords = meta?.chordsModified
+        ? extractChordsFromMusicXml(nextXml, currentScore.tempo_bpm)
+        : undefined;
+      const prevLyrics = (currentScore.analysis?.lyrics as LyricsData | undefined) ?? null;
+      const extractedLyrics = meta?.lyricsModified
+        ? extractLyricsDataFromMusicXml(nextXml, currentScore.tempo_bpm, prevLyrics)
+        : undefined;
+      const emptyLyrics: LyricsData = {
+        text: "",
+        segments: [],
+        language: prevLyrics?.language ?? null,
+        language_probability: prevLyrics?.language_probability ?? null,
+        source_used: prevLyrics?.source_used ?? "manual",
+        demucs_requested: prevLyrics?.demucs_requested ?? false,
+        demucs_fallback_used: prevLyrics?.demucs_fallback_used ?? false,
+        model_name: prevLyrics?.model_name ?? "manual",
+        device: prevLyrics?.device ?? "browser",
+        has_word_timestamps: false,
+        uncertain_segments: [],
+        alignment_uncertain_segments: [],
+        original_text: prevLyrics?.original_text ?? null,
+        processing_metadata: prevLyrics?.processing_metadata ?? {},
+        manually_edited: true,
+        updated_at: new Date().toISOString(),
+      };
+      const immediateScore: ScoreData = {
+        ...currentScore,
+        ...(extractedChords !== undefined ? { chords: extractedChords } : {}),
+        analysis: {
+          ...currentScore.analysis,
+          ...(meta?.chordsModified ? { chords_edited: true } : {}),
+          ...(meta?.lyricsModified ? { lyrics: extractedLyrics ?? emptyLyrics } : {}),
+        },
+      };
+      scoreDataRef.current = immediateScore;
+      setScoreData(immediateScore);
+    }
+
+    if (pendingXmlSyncRef.current) {
+      window.clearTimeout(pendingXmlSyncRef.current.timerId);
+    }
+    const timerId = window.setTimeout(() => {
+      if (pendingXmlSyncRef.current?.gen === gen) {
+        flushPendingXmlSync();
+      }
+    }, 0);
+    pendingXmlSyncRef.current = { xml: nextXml, meta, gen, timerId };
+
+    if (autosaveTimerRef.current) clearTimeout(autosaveTimerRef.current);
+    autosaveTimerRef.current = window.setTimeout(() => {
+      const synced = flushPendingXmlSync() ?? scoreDataRef.current;
+      if (synced) {
+        persistScore(synced, scoreVersion, nextXml);
+      }
+    }, 1500);
   };
 
   const handleUpdateChord = (chordId: string, symbol: string) => {
@@ -970,11 +1081,11 @@ export function ProjectStudioPage() {
         chords: prev.chords.map((c) =>
           c.id === chordId
             ? {
-                ...c,
-                symbol,
-                ...(nextRoot ? { root: nextRoot } : {}),
-                ...(nextQuality ? { quality: nextQuality } : {}),
-              }
+              ...c,
+              symbol,
+              ...(nextRoot ? { root: nextRoot } : {}),
+              ...(nextQuality ? { quality: nextQuality } : {}),
+            }
             : c,
         ),
         analysis: {
@@ -1573,7 +1684,10 @@ export function ProjectStudioPage() {
                   </span>
                   <Button
                     size="sm"
-                    onClick={() => persistScore(scoreData, scoreVersion, musicxml)}
+                    onClick={() => {
+                      const synced = flushPendingXmlSync() ?? scoreData;
+                      persistScore(synced, scoreVersion, musicxml);
+                    }}
                     disabled={saveStatus === "saving"}
                     className="whitespace-nowrap shrink-0"
                   >
@@ -2000,47 +2114,47 @@ export function ProjectStudioPage() {
               className={isMidiPlayground && activeTab === "notation" ? "hidden" : undefined}
             >
               <WaveformPlayer
-              mediaAssetId={isScoreProject ? null : waveformMediaAssetId}
-              isScoreOnly={isScoreProject}
-              notes={scoreData?.notes || []}
-              playbackNotes={playbackSequence.playbackNotes}
-              playbackDurationSec={
-                playbackSequence.totalPlaybackSec > 0 ? playbackSequence.totalPlaybackSec : undefined
-              }
-              metronomeBeatSchedule={playbackSequence.metronomeBeats}
-              pickupBeats={scoreStructure.hasPickup ? scoreStructure.pickupBeatsInUnit : 0}
-              beatUnitQuarters={getBeatUnitQuarters(scoreStructure.baseBeatType)}
-              durationSeconds={scoreData?.duration_seconds || activeAudioAsset?.duration_seconds || project.duration_seconds || 0}
-              tempoBpm={scoreData?.tempo_bpm || 120}
-              playheadSec={playheadSec}
-              onPlayheadChange={setPlayheadSec}
-              seekRequest={seekRequest}
-              onPlayingChange={setIsPlaybackActive}
-              externalToggleSignal={togglePlaySignal}
-              externalStopSignal={stopPlaySignal}
-              externalPlaybackRate={playbackRate}
-              onPlaybackRateChange={setPlaybackRate}
-              externalLoop={loopPlayback}
-              onLoopChange={setLoopPlayback}
-              timeSignature={scoreData?.time_signature || "4/4"}
-              metronomeSettings={metronomeSettings}
-              onMetronomeSettingsChange={handleMetronomeSettingsChange}
-              activeBeat={activeMetronomeBeat}
-              onActiveBeatChange={setActiveMetronomeBeat}
-              trimStartSec={!isScoreProject && activeAudioAsset ? trimStartSec : null}
-              trimEndSec={!isScoreProject && activeAudioAsset ? trimEndSec : null}
-              onTrimChange={(nextStart, nextEnd) => {
-                setTrimStartSec(nextStart);
-                setTrimEndSec(nextEnd);
-              }}
-              onDecodedAudioReady={({ durationSec, audioBuffer, signedUrl }) => {
-                setWaveformSignedUrl(signedUrl);
-                setWaveformDecodedBuffer(audioBuffer);
-                if (durationSec > 0) {
-                  setWaveformDurationSec(durationSec);
-                  setTrimEndSec((prevEnd) => (prevEnd <= 0 || prevEnd > durationSec + 0.05 ? durationSec : prevEnd));
+                mediaAssetId={isScoreProject ? null : waveformMediaAssetId}
+                isScoreOnly={isScoreProject}
+                notes={scoreData?.notes || []}
+                playbackNotes={playbackSequence.playbackNotes}
+                playbackDurationSec={
+                  playbackSequence.totalPlaybackSec > 0 ? playbackSequence.totalPlaybackSec : undefined
                 }
-              }}
+                metronomeBeatSchedule={playbackSequence.metronomeBeats}
+                pickupBeats={scoreStructure.hasPickup ? scoreStructure.pickupBeatsInUnit : 0}
+                beatUnitQuarters={getBeatUnitQuarters(scoreStructure.baseBeatType)}
+                durationSeconds={scoreData?.duration_seconds || activeAudioAsset?.duration_seconds || project.duration_seconds || 0}
+                tempoBpm={scoreData?.tempo_bpm || 120}
+                playheadSec={playheadSec}
+                onPlayheadChange={setPlayheadSec}
+                seekRequest={seekRequest}
+                onPlayingChange={setIsPlaybackActive}
+                externalToggleSignal={togglePlaySignal}
+                externalStopSignal={stopPlaySignal}
+                externalPlaybackRate={playbackRate}
+                onPlaybackRateChange={setPlaybackRate}
+                externalLoop={loopPlayback}
+                onLoopChange={setLoopPlayback}
+                timeSignature={scoreData?.time_signature || "4/4"}
+                metronomeSettings={metronomeSettings}
+                onMetronomeSettingsChange={handleMetronomeSettingsChange}
+                activeBeat={activeMetronomeBeat}
+                onActiveBeatChange={setActiveMetronomeBeat}
+                trimStartSec={!isScoreProject && activeAudioAsset ? trimStartSec : null}
+                trimEndSec={!isScoreProject && activeAudioAsset ? trimEndSec : null}
+                onTrimChange={(nextStart, nextEnd) => {
+                  setTrimStartSec(nextStart);
+                  setTrimEndSec(nextEnd);
+                }}
+                onDecodedAudioReady={({ durationSec, audioBuffer, signedUrl }) => {
+                  setWaveformSignedUrl(signedUrl);
+                  setWaveformDecodedBuffer(audioBuffer);
+                  if (durationSec > 0) {
+                    setWaveformDurationSec(durationSec);
+                    setTrimEndSec((prevEnd) => (prevEnd <= 0 || prevEnd > durationSec + 0.05 ? durationSec : prevEnd));
+                  }
+                }}
               />
             </div>
 
@@ -2220,11 +2334,10 @@ export function ProjectStudioPage() {
                     aria-pressed={showReferenceSheet}
                     onClick={toggleReferenceSheet}
                     title="Open a side-by-side local Reference Sheet (PDF or image)"
-                    className={`inline-flex h-7 items-center gap-1.5 rounded-md border px-2.5 text-xs font-medium transition-colors ${
-                      showReferenceSheet
-                        ? "border-violet-500 bg-violet-600 text-white"
-                        : "border-stone-300 bg-white text-stone-800 hover:bg-stone-100 dark:border-[#27273A] dark:bg-[#0D0D16] dark:text-[#F5F3FF] dark:hover:bg-white/10"
-                    }`}
+                    className={`inline-flex h-7 items-center gap-1.5 rounded-md border px-2.5 text-xs font-medium transition-colors ${showReferenceSheet
+                      ? "border-violet-500 bg-violet-600 text-white"
+                      : "border-stone-300 bg-white text-stone-800 hover:bg-stone-100 dark:border-[#27273A] dark:bg-[#0D0D16] dark:text-[#F5F3FF] dark:hover:bg-white/10"
+                      }`}
                   >
                     <PanelRightOpen className="h-3.5 w-3.5" />
                     Reference Sheet
@@ -2251,7 +2364,10 @@ export function ProjectStudioPage() {
                         key={t.id}
                         role="tab"
                         aria-selected={active}
-                        onClick={() => setActiveTab(t.id)}
+                        onClick={() => {
+                          if (t.id !== "notation") flushPendingXmlSync();
+                          setActiveTab(t.id);
+                        }}
                         className={`inline-flex shrink-0 min-h-[40px] items-center gap-2 rounded-lg px-3 py-1.5 text-xs transition-colors ${active
                           ? "bg-violet-600 text-white font-semibold shadow-sm dark:bg-[#8B5CF6] dark:text-[#F5F3FF] dark:font-medium"
                           : "text-stone-700 hover:text-stone-950 hover:bg-stone-200/60 font-medium dark:text-[#A1A1AA] dark:hover:text-[#F5F3FF] dark:hover:bg-[#181825]"
@@ -2302,11 +2418,10 @@ export function ProjectStudioPage() {
                       aria-expanded={showShortcutsPopover}
                       title="Keyboard shortcuts (?)"
                       onClick={() => setShowShortcutsPopover((v) => !v)}
-                      className={`inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md border text-xs transition-colors ${
-                        showShortcutsPopover
-                          ? "border-violet-500 bg-violet-600 text-white"
-                          : "border-stone-300 bg-white text-stone-700 hover:bg-stone-100 dark:border-[#27273A] dark:bg-[#181825] dark:text-[#C4C4D4] dark:hover:text-white"
-                      }`}
+                      className={`inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md border text-xs transition-colors ${showShortcutsPopover
+                        ? "border-violet-500 bg-violet-600 text-white"
+                        : "border-stone-300 bg-white text-stone-700 hover:bg-stone-100 dark:border-[#27273A] dark:bg-[#181825] dark:text-[#C4C4D4] dark:hover:text-white"
+                        }`}
                     >
                       <HelpCircle className="h-3.5 w-3.5" />
                     </button>

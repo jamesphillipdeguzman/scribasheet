@@ -17,7 +17,11 @@ import {
 } from "@/features/editor/measureSelectionUtils";
 import { midiSynth } from "@/features/editor/midiSynth";
 import {
+  computeDiatonicDragPitch,
   getMusicXmlMeasureNumbers,
+  getXmlNoteInfo,
+  type DiatonicPitchResult,
+  type XmlNoteInfo,
   type XmlNoteTarget,
 } from "@/features/editor/musicXmlEditor";
 import { type MeasureBoundingRect } from "@/features/editor/osmdCoordinateUtils";
@@ -30,7 +34,10 @@ import {
   resolveScoreSeekSec,
 } from "@/features/editor/musicXmlTimeline";
 import type { PlaybackSequence } from "@/features/editor/playbackSequence";
-import type { KeyMode } from "@/lib/keySignature";
+import {
+  formatPitchLabel,
+  type KeyMode,
+} from "@/lib/keySignature";
 import { getStoredTokens } from "@/services/api";
 import type { ScoreChord, ScoreNote, ScoreTrack } from "@/types/api";
 
@@ -68,12 +75,18 @@ export interface AlphaTabSheetViewerProps {
   externalFollowCursor?: boolean;
   canEdit?: boolean;
   editMode?: boolean;
+  noteInputMode?: boolean;
   selectedTarget?: XmlNoteTarget | null;
   selectedMeasures?: number[];
   selectionAnchorMeasure?: number | null;
   onSelectNoteTarget?: (target: XmlNoteTarget | null) => void;
   onSelectMeasures?: (measures: number[], anchor: number | null, focus?: number | null) => void;
   onClearAllSelection?: () => void;
+  onCommitNotePitch?: (
+    target: XmlNoteTarget,
+    pitch: { step: string; octave: number; alter?: number },
+  ) => void;
+  onRegisterNoteSelector?: (fn: ((measureNumber: number) => XmlNoteTarget | null) | null) => void;
   scrollContainerExternalRef?: MutableRefObject<HTMLDivElement | null>;
 }
 
@@ -145,12 +158,15 @@ export function AlphaTabSheetViewer({
   externalFollowCursor,
   canEdit = false,
   editMode = false,
+  noteInputMode = false,
   selectedTarget = null,
   selectedMeasures = [],
   selectionAnchorMeasure = null,
   onSelectNoteTarget,
   onSelectMeasures,
   onClearAllSelection,
+  onCommitNotePitch,
+  onRegisterNoteSelector,
   scrollContainerExternalRef,
 }: AlphaTabSheetViewerProps) {
   const scrollContainerRef = useRef<HTMLDivElement>(null);
@@ -174,6 +190,20 @@ export function AlphaTabSheetViewer({
   const noteHitboxesRef = useRef<AlphaTabNoteHitbox[]>([]);
   const measureRectsRef = useRef<MeasureBoundingRect[]>([]);
   const suppressNextClickRef = useRef(false);
+  const hoveredNoteIdRef = useRef<string | null>(null);
+  const activePreviewPitchRef = useRef<number | null>(null);
+  const noteDragSessionRef = useRef<{
+    pointerId: number;
+    target: XmlNoteTarget;
+    originRect: { left: number; top: number; width: number; height: number };
+    originInfo: XmlNoteInfo;
+    originLabel: string;
+    startClientY: number;
+    lineSpacingPx: number;
+    moved: boolean;
+    stepDelta: number;
+    previewPitch: DiatonicPitchResult;
+  } | null>(null);
   const marqueeSessionRef = useRef<{
     pointerId: number;
     startX: number;
@@ -196,6 +226,24 @@ export function AlphaTabSheetViewer({
     top: number;
     width: number;
     height: number;
+  } | null>(null);
+  const [hoveredNoteRect, setHoveredNoteRect] = useState<{
+    left: number;
+    top: number;
+    width: number;
+    height: number;
+  } | null>(null);
+  const [dragPreviewRect, setDragPreviewRect] = useState<{
+    left: number;
+    top: number;
+    width: number;
+    height: number;
+    translateY: number;
+  } | null>(null);
+  const [dragTooltip, setDragTooltip] = useState<{
+    text: string;
+    x: number;
+    y: number;
   } | null>(null);
   const [marqueeRect, setMarqueeRect] = useState<{
     left: number;
@@ -292,11 +340,11 @@ export function AlphaTabSheetViewer({
     setSelectedNoteRect(
       matched
         ? {
-            left: matched.left,
-            top: matched.top,
-            width: matched.width,
-            height: matched.height,
-          }
+          left: matched.left,
+          top: matched.top,
+          width: matched.width,
+          height: matched.height,
+        }
         : null,
     );
   }, []);
@@ -318,6 +366,54 @@ export function AlphaTabSheetViewer({
   useEffect(() => {
     syncSelectionOverlays();
   }, [selectedTarget, selectedMeasures, syncSelectionOverlays]);
+
+  const stopPreviewAudio = useCallback(() => {
+    if (activePreviewPitchRef.current !== null) {
+      try {
+        midiSynth.stopSustainedNote(activePreviewPitchRef.current);
+      } catch {
+        // Ignore audio preview teardown errors
+      }
+      activePreviewPitchRef.current = null;
+    }
+  }, []);
+
+  const cleanupNoteDragVisuals = useCallback(() => {
+    noteDragSessionRef.current = null;
+    setDragPreviewRect(null);
+    setDragTooltip(null);
+    if (scrollContainerRef.current) {
+      scrollContainerRef.current.style.cursor = "";
+      scrollContainerRef.current.style.userSelect = "";
+    }
+    stopPreviewAudio();
+  }, [stopPreviewAudio]);
+
+  useEffect(() => {
+    const onWindowKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && noteDragSessionRef.current) {
+        e.preventDefault();
+        cleanupNoteDragVisuals();
+      }
+    };
+    window.addEventListener("keydown", onWindowKeyDown);
+    return () => {
+      window.removeEventListener("keydown", onWindowKeyDown);
+      cleanupNoteDragVisuals();
+    };
+  }, [cleanupNoteDragVisuals]);
+
+  useEffect(() => {
+    if (!onRegisterNoteSelector) return;
+    onRegisterNoteSelector((measureNumber: number) => {
+      const hit =
+        noteHitboxesRef.current.find(
+          (hb) => hb.target.measureNumber === measureNumber && hb.target.pitchMidi !== null,
+        ) ?? noteHitboxesRef.current.find((hb) => hb.target.measureNumber === measureNumber);
+      return hit?.target ?? null;
+    });
+    return () => onRegisterNoteSelector(null);
+  }, [onRegisterNoteSelector]);
 
   const durationMs = useMemo(() => {
     const maxNote = notes.reduce((m, n) => Math.max(m, n.offset_sec), 0);
@@ -382,7 +478,7 @@ export function AlphaTabSheetViewer({
     const hasRenderedSvg = () =>
       Boolean(
         surfaceRef.current?.querySelector("svg, .at-surface svg, .at-main svg") ||
-          scrollContainerRef.current?.querySelector(".at-surface svg, .at-main svg, svg"),
+        scrollContainerRef.current?.querySelector(".at-surface svg, .at-main svg, svg"),
       );
 
     const initApi = () => {
@@ -836,10 +932,8 @@ export function AlphaTabSheetViewer({
       <style>{`
         .at-cursor-bar { background: rgba(59, 130, 246, 0.08); }
         .at-cursor-beat { background: #3b82f6 !important; width: 3px !important; box-shadow: 0 0 8px rgba(59, 130, 246, 0.75); }
-        .at-highlight * { fill: ${
-          activeBeatInfo?.voiceRoles?.[0] ? SATB_COLORS[activeBeatInfo.voiceRoles[0]] || "#3b82f6" : "#3b82f6"
-        } !important; stroke: ${
-          activeBeatInfo?.voiceRoles?.[0] ? SATB_COLORS[activeBeatInfo.voiceRoles[0]] || "#3b82f6" : "#3b82f6"
+        .at-highlight * { fill: ${activeBeatInfo?.voiceRoles?.[0] ? SATB_COLORS[activeBeatInfo.voiceRoles[0]] || "#3b82f6" : "#3b82f6"
+        } !important; stroke: ${activeBeatInfo?.voiceRoles?.[0] ? SATB_COLORS[activeBeatInfo.voiceRoles[0]] || "#3b82f6" : "#3b82f6"
         } !important; }
       `}</style>
 
@@ -893,11 +987,10 @@ export function AlphaTabSheetViewer({
             aria-label="Follow cursor"
             aria-pressed={followCursor}
             onClick={() => setFollowCursor((v) => !v)}
-            className={`h-8 rounded-lg border px-2.5 text-xs transition-colors ${
-              followCursor
+            className={`h-8 rounded-lg border px-2.5 text-xs transition-colors ${followCursor
                 ? "bg-emerald-100 text-emerald-900 border-emerald-400 font-semibold dark:border-emerald-500/40 dark:bg-emerald-500/20 dark:text-emerald-300 dark:font-medium"
                 : "bg-white hover:bg-stone-100 text-stone-800 border-stone-300 font-medium dark:border-[#27273A] dark:bg-[#11111B] dark:text-[#A1A1AA] dark:hover:text-[#F5F3FF]"
-            }`}
+              }`}
           >
             Follow Cursor
           </button>
@@ -906,11 +999,10 @@ export function AlphaTabSheetViewer({
             aria-label="Show chord symbols"
             aria-pressed={effectiveShowChords}
             onClick={handleToggleChords}
-            className={`h-8 rounded-lg border px-2.5 text-xs transition-colors focus:outline-none focus:ring-2 focus:ring-violet-500/40 ${
-              effectiveShowChords
+            className={`h-8 rounded-lg border px-2.5 text-xs transition-colors focus:outline-none focus:ring-2 focus:ring-violet-500/40 ${effectiveShowChords
                 ? "bg-violet-100 text-violet-900 border-violet-400 font-semibold dark:border-[#A78BFA]/60 dark:bg-[#7C3AED]/20 dark:text-[#F5F3FF] dark:font-medium"
                 : "bg-white hover:bg-stone-100 text-stone-800 border-stone-300 font-medium dark:border-[#27273A] dark:bg-[#11111B] dark:text-[#A1A1AA] dark:hover:text-[#F5F3FF]"
-            }`}
+              }`}
           >
             Chords
           </button>
@@ -1056,10 +1148,10 @@ export function AlphaTabSheetViewer({
                   const toggled =
                     orderedMeasures.length > 0
                       ? toggleMeasureInSelection(
-                          orderedMeasures,
-                          selectedMeasuresRef.current,
-                          hitMeasure.measureNumber,
-                        )
+                        orderedMeasures,
+                        selectedMeasuresRef.current,
+                        hitMeasure.measureNumber,
+                      )
                       : selectedMeasuresRef.current.includes(hitMeasure.measureNumber)
                         ? selectedMeasuresRef.current.filter((m) => m !== hitMeasure.measureNumber)
                         : [...selectedMeasuresRef.current, hitMeasure.measureNumber];
@@ -1095,14 +1187,53 @@ export function AlphaTabSheetViewer({
           onPointerDown={(e) => {
             if (!canEdit || isPlaying || (e.button !== undefined && e.button !== 0)) return;
             const surfaceEl = surfaceRef.current;
-            if (!surfaceEl || measureRectsRef.current.length === 0) return;
+            if (!surfaceEl) return;
             if (!Number.isFinite(e.clientX) || !Number.isFinite(e.clientY)) return;
             const sRect = surfaceEl.getBoundingClientRect();
             const startX = e.clientX - sRect.left;
             const startY = e.clientY - sRect.top;
-            if (findAlphaTabNoteAtPoint(noteHitboxesRef.current, startX, startY)) {
+            const noteHit = findAlphaTabNoteAtPoint(noteHitboxesRef.current, startX, startY);
+            if (noteHit) {
+              if (noteHit.target.pitchMidi !== null) {
+                const curXml = lastLoadedXmlRef.current ?? musicxmlRef.current ?? "";
+                const info = curXml ? getXmlNoteInfo(curXml, noteHit.target) : null;
+                if (info && !info.isRest && info.step && info.octave !== null) {
+                  const lineSpacingPx = Math.max(6, Math.min(14, (noteHit.height || 10) * zoom));
+                  const originLabel = formatPitchLabel(info.step, info.alter, info.octave);
+                  const initialPitch = computeDiatonicDragPitch(
+                    { step: info.step, octave: info.octave, alter: info.alter },
+                    0,
+                    info.keyFifths,
+                  );
+                  noteDragSessionRef.current = {
+                    pointerId: e.pointerId,
+                    target: noteHit.target,
+                    originRect: {
+                      left: noteHit.left,
+                      top: noteHit.top,
+                      width: noteHit.width,
+                      height: noteHit.height,
+                    },
+                    originInfo: info,
+                    originLabel,
+                    startClientY: e.clientY,
+                    lineSpacingPx,
+                    moved: false,
+                    stepDelta: 0,
+                    previewPitch: initialPitch,
+                  };
+                  onSelectNoteTarget?.(noteHit.target);
+                  onSelectMeasures?.([], null, null);
+                  try {
+                    scrollContainerRef.current?.setPointerCapture?.(e.pointerId);
+                  } catch {
+                    // ignore in jsdom
+                  }
+                }
+              }
               return;
             }
+            if (measureRectsRef.current.length === 0) return;
             const startHit = findMeasureRectAtPoint(measureRectsRef.current, startX, startY);
             marqueeSessionRef.current = {
               pointerId: e.pointerId,
@@ -1115,9 +1246,104 @@ export function AlphaTabSheetViewer({
             };
           }}
           onPointerMove={(e) => {
+            const noteDrag = noteDragSessionRef.current;
+            if (noteDrag && noteDrag.pointerId === e.pointerId) {
+              const deltaY = noteDrag.startClientY - e.clientY;
+              if (!Number.isFinite(deltaY)) return;
+              if (!noteDrag.moved && Math.abs(deltaY) < 4) return;
+              const justStarted = !noteDrag.moved;
+              noteDrag.moved = true;
+              e.preventDefault();
+
+              const stepPx = Math.max(3, noteDrag.lineSpacingPx / 2);
+              const stepDelta = Math.round(deltaY / stepPx);
+              const stepChanged = stepDelta !== noteDrag.stepDelta;
+              if (stepChanged) {
+                const nextPitch = computeDiatonicDragPitch(
+                  {
+                    step: noteDrag.originInfo.step!,
+                    octave: noteDrag.originInfo.octave!,
+                    alter: noteDrag.originInfo.alter,
+                  },
+                  stepDelta,
+                  noteDrag.originInfo.keyFifths,
+                );
+                noteDrag.stepDelta = stepDelta;
+                noteDrag.previewPitch = nextPitch;
+
+                if (activePreviewPitchRef.current !== nextPitch.midi) {
+                  stopPreviewAudio();
+                  activePreviewPitchRef.current = nextPitch.midi;
+                  try {
+                    midiSynth.startSustainedNote(nextPitch.midi, 82, 0.75, 0);
+                  } catch {
+                    // ignore
+                  }
+                }
+              }
+
+              if (scrollContainerRef.current) {
+                scrollContainerRef.current.style.cursor = "grabbing";
+                scrollContainerRef.current.style.userSelect = "none";
+              }
+
+              if (justStarted || stepChanged) {
+                const visualDy = -noteDrag.stepDelta * stepPx;
+                setDragPreviewRect({
+                  ...noteDrag.originRect,
+                  translateY: visualDy,
+                });
+                setDragTooltip({
+                  text: `${noteDrag.originLabel} → ${noteDrag.previewPitch.label}`,
+                  x: noteDrag.originRect.left + noteDrag.originRect.width + 8,
+                  y: Math.max(4, noteDrag.originRect.top + visualDy - 24),
+                });
+              }
+              return;
+            }
+
             const session = marqueeSessionRef.current;
             const surfaceEl = surfaceRef.current;
-            if (!session || session.pointerId !== e.pointerId || !surfaceEl) return;
+            if (!session) {
+              if (!surfaceEl || !canEdit || isPlaying || !Number.isFinite(e.clientX) || !Number.isFinite(e.clientY)) {
+                return;
+              }
+              const sRect = surfaceEl.getBoundingClientRect();
+              const hoverHit = findAlphaTabNoteAtPoint(
+                noteHitboxesRef.current,
+                e.clientX - sRect.left,
+                e.clientY - sRect.top,
+              );
+              const nextHoverId = hoverHit && hoverHit.target.pitchMidi !== null ? hoverHit.noteId : null;
+              if (nextHoverId !== hoveredNoteIdRef.current) {
+                hoveredNoteIdRef.current = nextHoverId;
+                setHoveredNoteRect(
+                  hoverHit && nextHoverId
+                    ? {
+                      left: hoverHit.left,
+                      top: hoverHit.top,
+                      width: hoverHit.width,
+                      height: hoverHit.height,
+                    }
+                    : null,
+                );
+              }
+              if (scrollContainerRef.current) {
+                const isSelectedHit =
+                  hoverHit &&
+                  selectedTargetRef.current &&
+                  hoverHit.target.measureNumber === selectedTargetRef.current.measureNumber &&
+                  hoverHit.target.pitchMidi === selectedTargetRef.current.pitchMidi &&
+                  Math.abs(hoverHit.target.onsetWhole - selectedTargetRef.current.onsetWhole) < 0.03;
+                scrollContainerRef.current.style.cursor = nextHoverId
+                  ? isSelectedHit || noteInputMode
+                    ? "grab"
+                    : "ns-resize"
+                  : "";
+              }
+              return;
+            }
+            if (session.pointerId !== e.pointerId || !surfaceEl) return;
             if (!Number.isFinite(e.clientX) || !Number.isFinite(e.clientY)) return;
             const sRect = surfaceEl.getBoundingClientRect();
             const curX = e.clientX - sRect.left;
@@ -1162,6 +1388,27 @@ export function AlphaTabSheetViewer({
             );
           }}
           onPointerUp={(e) => {
+            const noteDrag = noteDragSessionRef.current;
+            if (noteDrag && noteDrag.pointerId === e.pointerId) {
+              try {
+                scrollContainerRef.current?.releasePointerCapture?.(e.pointerId);
+              } catch {
+                // ignore
+              }
+              const { moved, stepDelta, target, previewPitch } = noteDrag;
+              cleanupNoteDragVisuals();
+              if (moved) {
+                suppressNextClickRef.current = true;
+                if (stepDelta !== 0) {
+                  onCommitNotePitch?.(target, {
+                    step: previewPitch.step,
+                    octave: previewPitch.octave,
+                    alter: previewPitch.alter,
+                  });
+                }
+              }
+              return;
+            }
             const session = marqueeSessionRef.current;
             if (!session || session.pointerId !== e.pointerId) return;
             const { moved } = session;
@@ -1172,14 +1419,28 @@ export function AlphaTabSheetViewer({
             }
           }}
           onPointerCancel={(e) => {
+            if (noteDragSessionRef.current?.pointerId === e.pointerId) {
+              try {
+                scrollContainerRef.current?.releasePointerCapture?.(e.pointerId);
+              } catch {
+                // ignore
+              }
+              cleanupNoteDragVisuals();
+              return;
+            }
             if (marqueeSessionRef.current?.pointerId === e.pointerId) {
               marqueeSessionRef.current = null;
               setMarqueeRect(null);
             }
           }}
-          className={`relative w-full max-w-full overflow-auto rounded-xl border border-[#27273A] bg-[#F8FAFC] p-2 sm:p-4 touch-pan-x touch-pan-y focus:outline-none ${
-            isFocusMode ? "flex-1 min-h-0" : "min-h-[280px] max-h-[560px]"
-          } ${onSeek || editMode ? "cursor-pointer" : ""}`}
+          onLostPointerCapture={(e) => {
+            if (noteDragSessionRef.current?.pointerId === e.pointerId) {
+              cleanupNoteDragVisuals();
+            }
+          }}
+          className={`relative w-full max-w-full overflow-auto rounded-xl border border-[#27273A] bg-[#F8FAFC] p-2 sm:p-4 touch-pan-x touch-pan-y focus:outline-none ${dragTooltip ? "select-none touch-none" : ""
+            } ${isFocusMode ? "flex-1 min-h-0" : "min-h-[280px] max-h-[560px]"
+            } ${onSeek || editMode ? "cursor-pointer" : ""}`}
         >
           <div className="relative min-w-[560px]">
             <div ref={surfaceRef} data-testid="alphatab-surface" className="relative min-w-[560px]" />
@@ -1203,6 +1464,23 @@ export function AlphaTabSheetViewer({
                 }}
               />
             ))}
+            {hoveredNoteRect && (
+              <div
+                data-testid="alphatab-hovered-note-ring"
+                style={{
+                  position: "absolute",
+                  left: `${hoveredNoteRect.left - 3}px`,
+                  top: `${hoveredNoteRect.top - 3}px`,
+                  width: `${hoveredNoteRect.width + 6}px`,
+                  height: `${hoveredNoteRect.height + 6}px`,
+                  border: "1.5px solid rgba(124, 58, 237, 0.65)",
+                  boxShadow: "0 0 6px rgba(124, 58, 237, 0.35)",
+                  borderRadius: "9999px",
+                  zIndex: 17,
+                  pointerEvents: "none",
+                }}
+              />
+            )}
             {selectedNoteRect && (
               <div
                 data-testid="alphatab-selected-note-highlight"
@@ -1215,12 +1493,55 @@ export function AlphaTabSheetViewer({
                   height: `${selectedNoteRect.height + 4}px`,
                   backgroundColor: "rgba(124, 58, 237, 0.35)",
                   border: "2px solid #7c3aed",
+                  boxShadow: "0 0 0 2px rgba(124, 58, 237, 0.35), 0 0 8px rgba(124, 58, 237, 0.3)",
                   borderRadius: "9999px",
                   zIndex: 18,
                   pointerEvents: "none",
                 }}
               />
             )}
+            {dragPreviewRect && (
+              <div
+                data-testid="alphatab-drag-preview-note"
+                style={{
+                  position: "absolute",
+                  left: `${dragPreviewRect.left - 2}px`,
+                  top: `${dragPreviewRect.top - 2}px`,
+                  width: `${dragPreviewRect.width + 4}px`,
+                  height: `${dragPreviewRect.height + 4}px`,
+                  transform: `translateY(${dragPreviewRect.translateY}px)`,
+                  backgroundColor: "rgba(124, 58, 237, 0.55)",
+                  border: "2px solid #6d28d9",
+                  borderRadius: "9999px",
+                  zIndex: 20,
+                  pointerEvents: "none",
+                }}
+              />
+            )}
+            {dragTooltip && (
+              <div
+                data-testid="staff-drag-pitch-tooltip"
+                style={{ left: `${dragTooltip.x}px`, top: `${dragTooltip.y}px` }}
+                className="pointer-events-none absolute z-40 rounded-md bg-violet-700 px-2 py-0.5 text-[11px] font-mono font-semibold text-white shadow-lg"
+              >
+                {dragTooltip.text}
+              </div>
+            )}
+            {!dragTooltip &&
+              selectedNoteRect &&
+              selectedTarget?.pitchMidi !== null &&
+              (noteInputMode || editMode) && (
+                <div
+                  data-testid="note-drag-affordance"
+                  style={{
+                    left: `${Math.max(4, selectedNoteRect.left + selectedNoteRect.width + 8)}px`,
+                    top: `${Math.max(4, selectedNoteRect.top - 24)}px`,
+                  }}
+                  className="pointer-events-none absolute z-30 flex items-center gap-1 rounded-md border border-violet-300 bg-violet-600/95 px-2 py-0.5 text-[10px] font-medium text-white shadow-sm"
+                >
+                  <span>Drag ↕ to change pitch</span>
+                </div>
+              )}
             {marqueeRect && (
               <div
                 data-testid="measure-marquee-box"
