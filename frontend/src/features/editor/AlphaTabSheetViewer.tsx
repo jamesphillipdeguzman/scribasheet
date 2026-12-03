@@ -27,6 +27,7 @@ import {
 } from "@/features/editor/musicXmlEditor";
 import { type MeasureBoundingRect } from "@/features/editor/osmdCoordinateUtils";
 import { ReferenceSplitLayout, type ReferenceSheetSplitConfig } from "@/features/editor/ReferenceSplitLayout";
+import { useTheme } from "@/features/theme/ThemeContext";
 import { injectChordsIntoMusicXml } from "@/features/editor/musicXmlChords";
 import { normalizeScorePayload } from "@/features/editor/musicXmlNormalization";
 import {
@@ -74,6 +75,7 @@ export interface AlphaTabSheetViewerProps {
   hideToolbar?: boolean;
   externalZoom?: number;
   externalFollowCursor?: boolean;
+  externalScoreDarkMode?: boolean;
   canEdit?: boolean;
   editMode?: boolean;
   noteInputMode?: boolean;
@@ -157,6 +159,7 @@ export function AlphaTabSheetViewer({
   hideToolbar = false,
   externalZoom,
   externalFollowCursor,
+  externalScoreDarkMode,
   canEdit = false,
   editMode = false,
   noteInputMode = false,
@@ -170,6 +173,8 @@ export function AlphaTabSheetViewer({
   onRegisterNoteSelector,
   scrollContainerExternalRef,
 }: AlphaTabSheetViewerProps) {
+  const { theme } = useTheme();
+  const scoreDarkMode = externalScoreDarkMode ?? (theme === "dark");
   const scrollContainerRef = useRef<HTMLDivElement>(null);
   const setScrollContainerRef = useCallback(
     (node: HTMLDivElement | null) => {
@@ -1599,12 +1604,18 @@ export function AlphaTabSheetViewer({
               manualScrollPauseUntilRef.current = performance.now() + 1200;
             }
           }}
-          className={`relative w-full max-w-full overflow-auto rounded-xl border border-[#27273A] bg-[#F8FAFC] p-2 sm:p-4 touch-pan-x touch-pan-y focus:outline-none ${dragTooltip ? "select-none touch-none" : ""
+          data-score-dark={scoreDarkMode ? "true" : "false"}
+          className={`relative w-full max-w-full overflow-auto rounded-xl border border-[#27273A] p-2 sm:p-4 touch-pan-x touch-pan-y focus:outline-none ${scoreDarkMode ? "bg-[#131620] text-[#E2E8F0]" : "bg-[#F8FAFC]"
+            } ${dragTooltip ? "select-none touch-none" : ""
             } ${isFocusMode ? "flex-1 h-full max-h-none min-h-0 overflow-y-auto" : "min-h-[280px] max-h-[560px]"
             } ${onSeek || editMode ? "cursor-pointer" : ""}`}
         >
           <div className="relative min-w-[560px]">
-            <div ref={surfaceRef} data-testid="alphatab-surface" className="relative min-w-[560px]" />
+            <div
+              ref={surfaceRef}
+              data-testid="alphatab-surface"
+              className={`relative min-w-[560px] ${scoreDarkMode ? "scriba-dark-notation-svg" : ""}`}
+            />
             {playheadRect.visible && (
               <div
                 ref={playheadElRef}

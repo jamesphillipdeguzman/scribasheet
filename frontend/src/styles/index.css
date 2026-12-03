@@ -143,3 +143,36 @@ html.light ::-webkit-scrollbar-thumb:hover {
 [data-testid="sheet-music-scroll-container"][data-editable="true"] g.vf-notehead:hover {
   filter: drop-shadow(0 0 3px rgba(124, 58, 237, 0.65));
 }
+
+/* Dark Sheet Music mode: screen-only inversion on inner notation SVGs */
+.scriba-dark-notation-svg svg {
+  filter: invert(0.91) hue-rotate(180deg);
+}
+
+/* Keep AlphaTab secondary voices (default ~39% black) clearly visible against dark paper */
+.scriba-dark-notation-svg [fill^="rgba(0,0,0,0.39"],
+.scriba-dark-notation-svg [fill^="rgba(0, 0, 0, 0.39"] {
+  fill: rgba(0, 0, 0, 0.85) !important;
+}
+.scriba-dark-notation-svg [stroke^="rgba(0,0,0,0.39"],
+.scriba-dark-notation-svg [stroke^="rgba(0, 0, 0, 0.39"] {
+  stroke: rgba(0, 0, 0, 0.85) !important;
+}
+
+/* Counter-invert OSMD in-SVG selected noteheads so #7c3aed stays purple */
+.scriba-dark-notation-svg [data-selected-notehead="true"] {
+  filter: hue-rotate(180deg) invert(0.91) drop-shadow(0 0 4px rgba(124, 58, 237, 0.7)) !important;
+}
+
+@media print {
+  [data-score-dark="true"] {
+    background-color: #ffffff !important;
+    color: #000000 !important;
+  }
+
+  .scriba-dark-notation-svg,
+  .scriba-dark-notation-svg svg,
+  .scriba-dark-notation-svg [data-selected-notehead="true"] {
+    filter: none !important;
+  }
+}

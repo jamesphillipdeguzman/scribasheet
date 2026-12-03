@@ -8,6 +8,7 @@ import { InlineScoreTextEditor } from "@/features/editor/InlineScoreTextEditor";
 import { type MetronomeSettings } from "@/features/editor/metronome";
 import { midiSynth } from "@/features/editor/midiSynth";
 import { ReferenceSplitLayout, type ReferenceSheetSplitConfig } from "@/features/editor/ReferenceSplitLayout";
+import { useTheme } from "@/features/theme/ThemeContext";
 import { type KeyChangeAction } from "@/features/editor/KeySignatureControl";
 import { type MeasureMeterChangePayload, type PendingOverflowWarning } from "@/features/editor/MeasureMeterControl";
 import {
@@ -408,6 +409,35 @@ export const SheetMusicViewer = memo(function SheetMusicViewer({
   const manualScrollPauseUntilRef = useRef<number>(0);
   const programmaticScrollAtRef = useRef<number>(0);
   const savedScrollRef = useRef<{ top: number; left: number } | null>(null);
+
+  const { theme } = useTheme();
+  const [scoreDarkOverride, setScoreDarkOverride] = useState<"dark" | "light" | null>(() => {
+    try {
+      const stored = window.localStorage?.getItem?.("scribasheet_score_dark_mode");
+      if (stored === "dark" || stored === "light") return stored;
+    } catch {
+      // ignore storage errors
+    }
+    return null;
+  });
+  const scoreDarkMode = scoreDarkOverride !== null ? scoreDarkOverride === "dark" : theme === "dark";
+  const handleToggleScoreDarkMode = useCallback(() => {
+    const next: "dark" | "light" = scoreDarkMode ? "light" : "dark";
+    setScoreDarkOverride(next);
+    try {
+      window.localStorage?.setItem?.("scribasheet_score_dark_mode", next);
+    } catch {
+      // ignore storage errors
+    }
+  }, [scoreDarkMode]);
+  const handleResetScoreDarkMode = useCallback(() => {
+    setScoreDarkOverride(null);
+    try {
+      window.localStorage?.removeItem?.("scribasheet_score_dark_mode");
+    } catch {
+      // ignore storage errors
+    }
+  }, []);
 
   const [zoom, setZoom] = useState(0.9);
   const zoomRef = useRef(zoom);
@@ -4808,6 +4838,10 @@ export const SheetMusicViewer = memo(function SheetMusicViewer({
     canSwitchEngine: true,
     engine,
     onEngineChange: handleEngineChange,
+    scoreDarkMode,
+    hasScoreDarkOverride: scoreDarkOverride !== null,
+    onToggleScoreDarkMode: handleToggleScoreDarkMode,
+    onResetScoreDarkMode: handleResetScoreDarkMode,
     noteInputActive: noteInputMode,
     onToggleNoteInput: onMusicXmlChange ? toggleNoteInputMode : undefined,
     onAddMeasure: onMusicXmlChange
@@ -5254,6 +5288,7 @@ export const SheetMusicViewer = memo(function SheetMusicViewer({
               hideToolbar={true}
               externalZoom={zoom}
               externalFollowCursor={followCursor}
+              externalScoreDarkMode={scoreDarkMode}
               canEdit={canEditScore}
               editMode={editMode}
               noteInputMode={noteInputMode}
@@ -5303,6 +5338,7 @@ export const SheetMusicViewer = memo(function SheetMusicViewer({
                 tabIndex={-1}
                 data-testid="sheet-music-scroll-container"
                 data-editable={onMusicXmlChange ? "true" : "false"}
+                data-score-dark={scoreDarkMode ? "true" : "false"}
                 onClick={handleScoreClick}
                 onDoubleClick={handleScoreDoubleClick}
                 onPointerDown={handleScorePointerDown}
@@ -5313,7 +5349,8 @@ export const SheetMusicViewer = memo(function SheetMusicViewer({
                 onWheel={handleManualScrollSignal}
                 onTouchMove={handleManualScrollSignal}
                 onScroll={handleManualScrollSignal}
-                className={`relative w-full max-w-full overflow-auto rounded-xl border border-[#27273A] bg-[#F8FAFC] p-2 sm:p-4 touch-pan-x touch-pan-y focus:outline-none ${dragTooltip ? "select-none touch-none" : ""
+                className={`relative w-full max-w-full overflow-auto rounded-xl border border-[#27273A] p-2 sm:p-4 touch-pan-x touch-pan-y focus:outline-none ${scoreDarkMode ? "bg-[#131620] text-[#E2E8F0]" : "bg-[#F8FAFC]"
+                  } ${dragTooltip ? "select-none touch-none" : ""
                   } ${isFocusMode ? "flex-1 min-h-0" : "min-h-[280px] max-h-[560px]"
                   } ${onSeek || editMode ? "cursor-pointer" : ""}`}
               >
@@ -5341,7 +5378,11 @@ export const SheetMusicViewer = memo(function SheetMusicViewer({
                   </div>
                 )}
                 <div className="relative min-w-[560px]">
-                  <div ref={containerRef} />
+                  <div
+                    ref={containerRef}
+                    data-testid="osmd-svg-layer"
+                    className={scoreDarkMode ? "scriba-dark-notation-svg" : ""}
+                  />
                   {selectedMeasureRects.map((rect) => (
                     <div
                       key={`sel-measure-${rect.measureNumber}`}

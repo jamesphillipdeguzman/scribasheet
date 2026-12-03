@@ -4,6 +4,7 @@ import {
   Columns2,
   Maximize2,
   Minimize2,
+  Moon,
   PanelLeftClose,
   PanelLeftOpen,
   Pause,
@@ -11,6 +12,7 @@ import {
   Play,
   Printer,
   Square,
+  Sun,
   ZoomIn,
   ZoomOut,
 } from "lucide-react";
@@ -100,6 +102,10 @@ export interface NotationMenuBarProps {
   canSwitchEngine?: boolean;
   engine?: "osmd" | "alphatab";
   onEngineChange?: (engine: "osmd" | "alphatab") => void;
+  scoreDarkMode?: boolean;
+  hasScoreDarkOverride?: boolean;
+  onToggleScoreDarkMode?: () => void;
+  onResetScoreDarkMode?: () => void;
 
   // Add menu
   noteInputActive?: boolean;
@@ -199,6 +205,10 @@ export function NotationMenuBar({
   canSwitchEngine = false,
   engine = "osmd",
   onEngineChange,
+  scoreDarkMode = false,
+  hasScoreDarkOverride = false,
+  onToggleScoreDarkMode,
+  onResetScoreDarkMode,
   noteInputActive = false,
   onToggleNoteInput,
   onAddMeasure,
@@ -391,6 +401,18 @@ export function NotationMenuBar({
         checked: followCursor,
         onSelect: onToggleFollowCursor,
       },
+      onToggleScoreDarkMode && {
+        id: "view-dark-sheet-music",
+        label: "Dark Sheet Music",
+        checked: scoreDarkMode,
+        onSelect: onToggleScoreDarkMode,
+      },
+      hasScoreDarkOverride &&
+        onResetScoreDarkMode && {
+          id: "view-reset-score-theme",
+          label: "Match App Theme (Reset)",
+          onSelect: onResetScoreDarkMode,
+        },
       canSwitchEngine && onEngineChange && { id: "sep-view-2", separator: true as const },
       canSwitchEngine &&
         onEngineChange && {
@@ -583,6 +605,10 @@ export function NotationMenuBar({
     showReferenceSheet,
     sidebarOpen,
     canToggleMixer,
+    scoreDarkMode,
+    hasScoreDarkOverride,
+    onToggleScoreDarkMode,
+    onResetScoreDarkMode,
   ]);
 
   const closeMenuAndRestoreFocus = useCallback(
@@ -896,6 +922,28 @@ export function NotationMenuBar({
             <ZoomIn className="h-3.5 w-3.5" />
           </button>
         </div>
+
+        {onToggleScoreDarkMode && (
+          <button
+            type="button"
+            data-testid="score-dark-mode-toggle"
+            aria-label="Dark sheet music"
+            aria-pressed={scoreDarkMode}
+            title={
+              scoreDarkMode
+                ? "Dark Sheet Music (On) — click to switch to light paper"
+                : "Dark Sheet Music (Off) — click to switch to dark paper"
+            }
+            onClick={onToggleScoreDarkMode}
+            className={`inline-flex h-7 w-7 items-center justify-center rounded border transition-colors ${
+              scoreDarkMode
+                ? "border-violet-400 bg-violet-100 text-violet-900 dark:border-violet-500/40 dark:bg-violet-500/20 dark:text-violet-200"
+                : "border-stone-300 bg-white text-stone-700 hover:bg-stone-100 dark:border-[#27273A] dark:bg-[#181825] dark:text-[#C4C4D4] dark:hover:text-white"
+            }`}
+          >
+            {scoreDarkMode ? <Moon className="h-3.5 w-3.5" /> : <Sun className="h-3.5 w-3.5" />}
+          </button>
+        )}
 
         {onPrintPdf && (
           <button
