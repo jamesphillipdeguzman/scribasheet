@@ -195,6 +195,14 @@ export function AlphaTabSheetViewer({
   const manualScrollPauseUntilRef = useRef<number>(0);
   const programmaticScrollAtRef = useRef<number>(0);
   const lastSyncedSecRef = useRef<number>(0);
+  const playheadElRef = useRef<HTMLDivElement | null>(null);
+  const playheadGeomRef = useRef({
+    visible: false,
+    left: 0,
+    top: 0,
+    height: 80,
+    systemIndex: 0,
+  });
   const suppressNextClickRef = useRef(false);
   const hoveredNoteIdRef = useRef<string | null>(null);
   const activePreviewPitchRef = useRef<number | null>(null);
@@ -451,7 +459,17 @@ export function AlphaTabSheetViewer({
       systemIndex: base.systemIndex,
     };
 
+    playheadGeomRef.current = geom;
+    if (playheadElRef.current) {
+      playheadElRef.current.style.transform = `translate3d(${geom.left}px, ${geom.top}px, 0)`;
+      playheadElRef.current.style.height = `${geom.height}px`;
+    }
+
+    // Avoid React re-renders on every animation frame during playback; only toggle visibility or sync static state when paused
     setPlayheadRect((prev) => {
+      if (isPlayingRef.current && prev.visible === geom.visible) {
+        return prev;
+      }
       if (
         prev.visible === geom.visible &&
         prev.systemIndex === geom.systemIndex &&
@@ -1589,15 +1607,19 @@ export function AlphaTabSheetViewer({
             <div ref={surfaceRef} data-testid="alphatab-surface" className="relative min-w-[560px]" />
             {playheadRect.visible && (
               <div
+                ref={playheadElRef}
                 data-testid="sheet-music-playhead"
                 style={{
                   position: "absolute",
-                  left: `${playheadRect.left}px`,
-                  top: `${playheadRect.top}px`,
-                  height: `${playheadRect.height}px`,
+                  left: 0,
+                  top: 0,
+                  transform: `translate3d(${playheadGeomRef.current.left}px, ${playheadGeomRef.current.top}px, 0)`,
+                  height: `${playheadGeomRef.current.height}px`,
                   width: "3px",
                   backgroundColor: "#3b82f6",
                   boxShadow: "0 0 8px rgba(59, 130, 246, 0.75)",
+                  transition: "none",
+                  willChange: "transform",
                   zIndex: 20,
                   pointerEvents: "none",
                 }}

@@ -67,6 +67,7 @@ interface AlphaTabBeatBoundsLike {
   beat?: AlphaTabBeatLike;
   visualBounds?: AlphaTabBoundsLike;
   realBounds?: AlphaTabBoundsLike;
+  onNotesX?: number;
   notes?: AlphaTabNoteBoundsLike[];
 }
 
@@ -229,7 +230,14 @@ export function extractAlphaTabGeometry(
       }
 
       const timelineSeg = timeline?.segments.find((s) => s.measureNumber === measureNumber) ?? timeline?.segments[mIdx];
-      let sawBeatInBar = false;
+      const measureBeatBuckets = new Map<
+        number,
+        {
+          wholeNote: number;
+          sec: number;
+          candidates: Array<{ x: number; isRest: boolean; hasOnNotesX: boolean }>;
+        }
+      >();
 
       for (const barBounds of mb.bars ?? []) {
         for (const beatBounds of barBounds.beats ?? []) {
@@ -239,24 +247,39 @@ export function extractAlphaTabGeometry(
           const staffNumber = (beat.voice?.bar?.staff?.index ?? 0) + 1;
           const voiceIdx = (beat.voice?.index ?? 0) + 1;
           const rawStart =
-            typeof beat.absolutePlaybackStart === "number"
+            typeof beat.absolutePlaybackStart === "number" && Number.isFinite(beat.absolutePlaybackStart)
               ? beat.absolutePlaybackStart
-              : typeof beat.playbackStart === "number"
-                ? beat.playbackStart
-                : 0;
+              : (timelineSeg ? timelineSeg.wholeNoteStart * ALPHATAB_TICKS_PER_WHOLE : 0) +
+                (typeof beat.playbackStart === "number" && Number.isFinite(beat.playbackStart)
+                  ? beat.playbackStart
+                  : 0);
           const onsetWhole = Math.max(0, rawStart / ALPHATAB_TICKS_PER_WHOLE);
           const beatBox = beatBounds.visualBounds ?? beatBounds.realBounds;
-          if (beatBox && Number.isFinite(beatBox.x)) {
-            sawBeatInBar = true;
+          const hasOnNotesX =
+            typeof beatBounds.onNotesX === "number" && Number.isFinite(beatBounds.onNotesX);
+          const rawBeatX = hasOnNotesX
+            ? (beatBounds.onNotesX as number)
+            : beatBox && Number.isFinite(beatBox.x)
+              ? beatBox.x
+              : NaN;
+          if (Number.isFinite(rawBeatX)) {
+            const tickKey = Math.round(onsetWhole * ALPHATAB_TICKS_PER_WHOLE);
             const snapSec = timeline ? wholeNotesToTimeSec(timeline, onsetWhole) : onsetWhole * 2;
-            rawCursorSnapshots.push({
-              wholeNote: onsetWhole,
-              sec: snapSec,
-              left: offsetX + beatBox.x * scaleX,
-              top: sysTop,
-              height: sysHeight,
-              systemIndex: sysIdx,
-            });
+            const bucket = measureBeatBuckets.get(tickKey);
+            const cand = {
+              x: offsetX + rawBeatX * scaleX,
+              isRest: Boolean(beat.isRest),
+              hasOnNotesX,
+            };
+            if (bucket) {
+              bucket.candidates.push(cand);
+            } else {
+              measureBeatBuckets.set(tickKey, {
+                wholeNote: onsetWhole,
+                sec: snapSec,
+                candidates: [cand],
+              });
+            }
           }
 
           const noteList = beatBounds.notes ?? [];
@@ -314,8 +337,38 @@ export function extractAlphaTabGeometry(
         }
       }
 
+      const sortedBuckets = Array.from(measureBeatBuckets.entries()).sort((a, b) => a[0] - b[0]);
+      let prevMeasureX = barLeft > 0 ? barLeft : -Infinity;
+
+      for (const [, bucket] of sortedBuckets) {
+        const pitched = bucket.candidates.filter((c) => !c.isRest);
+        const pool = pitched.length > 0 ? pitched : bucket.candidates;
+        const withOnNotesX = pool.filter((c) => c.hasOnNotesX);
+        const preferred = withOnNotesX.length > 0 ? withOnNotesX : pool;
+        const xs = preferred.map((c) => c.x).sort((a, b) => a - b);
+        const mid = Math.floor(xs.length / 2);
+        let resolvedX =
+          xs.length % 2 === 1 ? xs[mid] : (xs[mid - 1] + xs[mid]) / 2;
+
+        // Enforce chronological non-decreasing X strictly within the same measure (never across systems)
+        if (resolvedX < prevMeasureX) {
+          resolvedX = prevMeasureX;
+        } else {
+          prevMeasureX = resolvedX;
+        }
+
+        rawCursorSnapshots.push({
+          wholeNote: bucket.wholeNote,
+          sec: bucket.sec,
+          left: resolvedX,
+          top: sysTop,
+          height: sysHeight,
+          systemIndex: sysIdx,
+        });
+      }
+
       if (timelineSeg && barRight > barLeft) {
-        if (!sawBeatInBar) {
+        if (sortedBuckets.length === 0) {
           rawCursorSnapshots.push({
             wholeNote: timelineSeg.wholeNoteStart,
             sec: timelineSeg.secStart,
@@ -328,7 +381,7 @@ export function extractAlphaTabGeometry(
         rawCursorSnapshots.push({
           wholeNote: Math.max(timelineSeg.wholeNoteStart, timelineSeg.wholeNoteEnd - 1e-4),
           sec: Math.max(timelineSeg.secStart, timelineSeg.secEnd - 1e-4),
-          left: barRight,
+          left: Math.max(prevMeasureX, barRight),
           top: sysTop,
           height: sysHeight,
           systemIndex: sysIdx,
@@ -337,8 +390,8 @@ export function extractAlphaTabGeometry(
     }
   }
 
-  // Deduplicate simultaneous beats (keeping leftmost x) and sort by wholeNote
-  rawCursorSnapshots.sort((a, b) => a.wholeNote - b.wholeNote || a.left - b.left);
+  // Sort chronologically by musical onset (wholeNote) and deduplicate same-onset/same-system entries
+  rawCursorSnapshots.sort((a, b) => a.wholeNote - b.wholeNote || a.systemIndex - b.systemIndex || a.left - b.left);
   const cursorSnapshots: AlphaTabCursorSnapshot[] = [];
   for (const snap of rawCursorSnapshots) {
     const prev = cursorSnapshots[cursorSnapshots.length - 1];
