@@ -710,7 +710,7 @@ def _pack_notes_into_voices(
         return [[]]
 
     step = 1.0 / grid_ql
-    raw_events: list[tuple[float, float, int, int]] = []
+    raw_events: list[tuple[float, float, int, int, float, float]] = []
     for n in sorted_notes:
         start_ql = max(0.0, round(n.onset_sec * beats_per_sec * step) / step)
         raw_dur_ql = max(grid_ql, (n.offset_sec - n.onset_sec) * beats_per_sec)
@@ -723,55 +723,80 @@ def _pack_notes_into_voices(
             overshoot = end_ql - next_bar
             if 0.0 < overshoot <= 0.5 and (next_bar - start_ql) >= 1.0:
                 end_ql = next_bar
-        raw_events.append((start_ql, end_ql, n.pitch_midi, n.velocity))
+        r_onset = float(n.raw_onset_sec) if getattr(n, "raw_onset_sec", None) is not None else float(n.onset_sec)
+        r_offset = float(n.raw_offset_sec) if getattr(n, "raw_offset_sec", None) is not None else float(n.offset_sec)
+        raw_events.append((start_ql, end_ql, n.pitch_midi, n.velocity, r_onset, r_offset))
 
     # Group simultaneous notes at the same quantized onset into chords (even with minor release diff)
     raw_events.sort(key=lambda x: (x[0], -x[1], x[2]))
-    chord_groups: list[tuple[float, float, list[int], int]] = []
-    for start_ql, end_ql, pitch, vel in raw_events:
+    chord_groups: list[tuple[float, float, list[int], int, float, float]] = []
+    for start_ql, end_ql, pitch, vel, r_onset, r_offset in raw_events:
         placed_in_chord = False
         for idx in range(len(chord_groups) - 1, -1, -1):
-            g_s, g_e, g_pitches, _ = chord_groups[idx]
+            g_s, g_e, g_pitches, g_vel, g_rs, g_re = chord_groups[idx]
             if abs(g_s - start_ql) > 1e-6:
                 break
             if pitch not in g_pitches and abs(g_e - end_ql) <= max(grid_ql, 0.5):
                 g_pitches.append(pitch)
+                chord_groups[idx] = (g_s, g_e, g_pitches, g_vel, min(g_rs, r_onset), max(g_re, r_offset))
                 placed_in_chord = True
                 break
         if not placed_in_chord:
-            chord_groups.append((start_ql, end_ql, [pitch], vel))
+            chord_groups.append((start_ql, end_ql, [pitch], vel, r_onset, r_offset))
 
-    voices: list[list[tuple[float, float, list[int], int]]] = []
+    voices: list[list[tuple[float, float, list[int], int, float, float]]] = []
     voice_ends: list[float] = []
     preferred_max_voices = 2
+    sustain_tol_ql = max(0.25, grid_ql * 0.5)
 
-    for start_ql, end_ql, pitches, vel in chord_groups:
+    for start_ql, end_ql, pitches, vel, r_onset, r_offset in chord_groups:
         sorted_p = sorted(pitches)
         placed = False
         # 1. Try placing without overlap in existing voices (preferring Voice 1, then Voice 2)
         for v_idx, v_end in enumerate(voice_ends):
             if start_ql >= v_end - 1e-6:
-                voices[v_idx].append((start_ql, end_ql, sorted_p, vel))
+                voices[v_idx].append((start_ql, end_ql, sorted_p, vel, r_onset, r_offset))
                 voice_ends[v_idx] = end_ql
                 placed = True
                 break
 
-        # 2. If voices < 2, allocate Voice 2
+        # 1b. Context-aware sustain-overlap tolerance: keep sequential melodic phrases in Voice 1
+        # when a tiny transcription tail (<= 65ms or <= 1/16 beat) overlaps the next onset.
+        if not placed and voices and voices[0]:
+            prev_s, prev_e, prev_p, prev_vel, prev_rs, prev_re = voices[0][-1]
+            if start_ql >= prev_s + grid_ql - 1e-6:
+                raw_overlap_sec = prev_re - r_onset
+                quant_overlap_ql = prev_e - start_ql
+                prev_dur_ql = prev_e - prev_s
+                is_tail_artifact = (
+                    (raw_overlap_sec <= 0.065 and prev_dur_ql <= 1.5 + 1e-6)
+                    or (quant_overlap_ql <= sustain_tol_ql + 1e-6 and prev_dur_ql <= 1.5 + 1e-6)
+                )
+                if is_tail_artifact:
+                    trimmed_dur = _normalize_duration_ql(start_ql - prev_s, grid_ql)
+                    new_prev_e = min(start_ql, prev_s + trimmed_dur)
+                    if new_prev_e > prev_s + 1e-6 and abs(new_prev_e - start_ql) < 1e-6:
+                        voices[0][-1] = (prev_s, new_prev_e, prev_p, prev_vel, prev_rs, min(prev_re, r_onset))
+                        voices[0].append((start_ql, end_ql, sorted_p, vel, r_onset, r_offset))
+                        voice_ends[0] = end_ql
+                        placed = True
+
+        # 2. If voices < 2, allocate Voice 2 (genuine polyphony)
         if not placed and len(voices) < preferred_max_voices:
-            voices.append([(start_ql, end_ql, sorted_p, vel)])
+            voices.append([(start_ql, end_ql, sorted_p, vel, r_onset, r_offset)])
             voice_ends.append(end_ql)
             placed = True
 
         # 3. If both voices are occupied, trim a trailing sustain tail if onset advanced >= grid_ql
         if not placed:
             for v_idx in range(len(voices)):
-                prev_s, _prev_e, prev_p, prev_vel = voices[v_idx][-1]
+                prev_s, _prev_e, prev_p, prev_vel, prev_rs, prev_re = voices[v_idx][-1]
                 if start_ql >= prev_s + grid_ql - 1e-6:
                     trimmed_dur = _normalize_duration_ql(start_ql - prev_s, grid_ql)
                     new_prev_e = min(start_ql, prev_s + trimmed_dur)
                     if new_prev_e > prev_s + 1e-6:
-                        voices[v_idx][-1] = (prev_s, new_prev_e, prev_p, prev_vel)
-                        voices[v_idx].append((start_ql, end_ql, sorted_p, vel))
+                        voices[v_idx][-1] = (prev_s, new_prev_e, prev_p, prev_vel, prev_rs, prev_re)
+                        voices[v_idx].append((start_ql, end_ql, sorted_p, vel, r_onset, r_offset))
                         voice_ends[v_idx] = end_ql
                         placed = True
                         break
@@ -783,10 +808,29 @@ def _pack_notes_into_voices(
                 start_ql,
                 len(voices) + 1,
             )
-            voices.append([(start_ql, end_ql, sorted_p, vel)])
+            voices.append([(start_ql, end_ql, sorted_p, vel, r_onset, r_offset)])
             voice_ends.append(end_ql)
 
-    return voices or [[]]
+    # Post-assignment consolidation: move isolated non-overlapping Voice 2 notes back into Voice 1
+    if len(voices) > 1 and voices[0]:
+        v1 = voices[0]
+        for v_idx in range(1, len(voices)):
+            remaining: list[tuple[float, float, list[int], int, float, float]] = []
+            for ev in voices[v_idx]:
+                ev_s, ev_e = ev[0], ev[1]
+                overlaps_v1 = any(v1_ev[1] > ev_s + 1e-6 and v1_ev[0] < ev_e - 1e-6 for v1_ev in v1)
+                if not overlaps_v1:
+                    v1.append(ev)
+                else:
+                    remaining.append(ev)
+            voices[v_idx] = remaining
+        v1.sort(key=lambda x: (x[0], x[2]))
+        voices = [v for v_idx, v in enumerate(voices) if v_idx == 0 or len(v) > 0]
+
+    return [
+        [(s, e, p, vel) for (s, e, p, vel, _rs, _re) in v_list]
+        for v_list in voices
+    ] or [[]]
 
 
 def _to_music21_ql(dur_ql: float) -> float | Fraction:

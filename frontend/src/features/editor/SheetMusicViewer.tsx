@@ -78,7 +78,9 @@ import {
   getChordSiblingTargets,
   getMusicXmlMeasureNumbers,
   getXmlNoteInfo,
+  hasMultiVoiceInXml,
   insertLetterNoteIntoXml,
+  mergeVoicesToV1InXml,
   type NoteLetter,
   pasteMeasureMusicalClipboard,
   type PlaygroundClefMode,
@@ -4890,6 +4892,20 @@ export const SheetMusicViewer = memo(function SheetMusicViewer({
     onToggleMetronome: midiController.hasMetronomeControls
       ? midiController.toggleStandaloneMetronome
       : undefined,
+    hasMultiVoiceInSelection:
+      (selectedTarget !== null || selectedMeasures.length > 0 || selectedMeasureNumber !== null) &&
+      hasMultiVoiceInXml(activeXml, {
+        measureNumber: selectedTarget?.measureNumber ?? selectedMeasureNumber,
+        measureNumbers: selectedMeasures.length > 0 ? selectedMeasures : undefined,
+        staffNumber: selectedTarget?.staffNumber ?? null,
+      }),
+    hasMultiVoiceInScore: hasMultiVoiceInXml(activeXml),
+    onMergeVoicesSelection: onMusicXmlChange
+      ? () => handleMergeVoices("measure")
+      : undefined,
+    onMergeVoicesScore: onMusicXmlChange
+      ? () => handleMergeVoices("score")
+      : undefined,
   };
 
   if (payloadStatus === "empty" && !musicxml?.trim()) {
@@ -5026,6 +5042,25 @@ export const SheetMusicViewer = memo(function SheetMusicViewer({
     const res = setXmlNoteVoice(activeXml, selectedTarget, voice);
     if (res) applyXmlEdit(res.xml, selectedTarget);
   };
+
+  function handleMergeVoices(scope: "measure" | "staff" | "score") {
+    if (!onMusicXmlChange || !activeXml.trim()) return;
+    const measureList = selectedMeasures.length > 0 ? selectedMeasures : undefined;
+    const targetMeasure = selectedTarget?.measureNumber ?? selectedMeasureNumber;
+    const res = mergeVoicesToV1InXml(activeXml, {
+      scope,
+      measureNumber: scope === "measure" ? targetMeasure : null,
+      measureNumbers: scope === "measure" ? measureList : undefined,
+      staffNumber: scope !== "score" ? selectedTarget?.staffNumber ?? null : null,
+    });
+    if (!res.changed) return;
+    const nextTarget = selectedTarget ? { ...selectedTarget, voice: "1" } : null;
+    const msg =
+      res.preservedPolyphonyCount > 0
+        ? `Merged ${res.mergedNoteCount} non-overlapping note(s) to Voice 1 (preserved ${res.preservedPolyphonyCount} polyphonic note(s)).`
+        : `Merged ${res.mergedNoteCount} note(s) to Voice 1.`;
+    applyXmlEdit(res.xml, nextTarget, msg);
+  }
 
   const handleTransposeNote = (semitones: number) => {
     if (!selectedTarget) return;
@@ -5250,6 +5285,10 @@ export const SheetMusicViewer = memo(function SheetMusicViewer({
             onAddTempoMarking={onMusicXmlChange ? handleAddTempoMarking : undefined}
             isChordEditorOpen={Boolean(inlineChordSession)}
             isLyricEditorOpen={Boolean(inlineLyricSession)}
+            hasMultiVoiceInSelection={commonMenuBarProps.hasMultiVoiceInSelection}
+            hasMultiVoiceInScore={commonMenuBarProps.hasMultiVoiceInScore}
+            onMergeVoicesSelection={commonMenuBarProps.onMergeVoicesSelection}
+            onMergeVoicesScore={commonMenuBarProps.onMergeVoicesScore}
             midiController={midiController}
             onTempoChange={onTempoChange}
           />

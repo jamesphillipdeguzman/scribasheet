@@ -151,6 +151,10 @@ export interface NotationInspectorSidebarProps {
   onAddTempoMarking?: () => void;
   isChordEditorOpen?: boolean;
   isLyricEditorOpen?: boolean;
+  hasMultiVoiceInSelection?: boolean;
+  hasMultiVoiceInScore?: boolean;
+  onMergeVoicesSelection?: () => void;
+  onMergeVoicesScore?: () => void;
 
   // MIDI & Mic controller
   midiController: NotationMidiController;
@@ -216,6 +220,10 @@ export function NotationInspectorSidebar({
   onAddTempoMarking,
   isChordEditorOpen = false,
   isLyricEditorOpen = false,
+  hasMultiVoiceInSelection = false,
+  hasMultiVoiceInScore = false,
+  onMergeVoicesSelection,
+  onMergeVoicesScore,
   midiController,
   onTempoChange,
 }: NotationInspectorSidebarProps) {
@@ -1093,6 +1101,45 @@ export function NotationInspectorSidebar({
                 </div>
               </div>
             )}
+
+            {(hasMultiVoiceInSelection || hasMultiVoiceInScore) &&
+              (onMergeVoicesSelection || onMergeVoicesScore) && (
+                <div
+                  data-testid="inspector-merge-voices-card"
+                  className="rounded-lg border border-stone-300 bg-white p-2.5 space-y-1.5 dark:border-[#27273A] dark:bg-[#181825]"
+                >
+                  <div className="text-[10px] font-semibold uppercase tracking-wider text-stone-500 dark:text-[#A1A1AA]">
+                    Voice Consolidation
+                  </div>
+                  <div className="text-[11px] text-stone-600 dark:text-[#A1A1AA]">
+                    Flatten non-overlapping Voice 2+ notes into Voice 1 while keeping true polyphony.
+                  </div>
+                  <div className="flex flex-col gap-1">
+                    {onMergeVoicesSelection && hasMultiVoiceInSelection && (
+                      <button
+                        type="button"
+                        data-testid="inspector-merge-voices-selection-btn"
+                        disabled={effectiveLocked}
+                        onClick={onMergeVoicesSelection}
+                        className={chipBtn(false, effectiveLocked)}
+                      >
+                        Merge Voices (Flatten to V1)
+                      </button>
+                    )}
+                    {onMergeVoicesScore && hasMultiVoiceInScore && (
+                      <button
+                        type="button"
+                        data-testid="inspector-merge-voices-score-btn"
+                        disabled={effectiveLocked}
+                        onClick={onMergeVoicesScore}
+                        className={chipBtn(false, effectiveLocked)}
+                      >
+                        Flatten All Measures to V1
+                      </button>
+                    )}
+                  </div>
+                </div>
+              )}
 
             {/* Pitch, Measure & Text Actions */}
             <div className="space-y-2 border-t border-stone-200 pt-2.5 dark:border-[#27273A]">

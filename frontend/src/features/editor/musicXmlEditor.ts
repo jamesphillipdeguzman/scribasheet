@@ -4932,3 +4932,381 @@ export function musicXmlToScoreNotes(
   outNotes.sort((a, b) => a.onset_sec - b.onset_sec || a.track_index - b.track_index || a.pitch_midi - b.pitch_midi);
   return { notes: outNotes, durationSeconds: Number(maxOffsetSec.toFixed(3)) };
 }
+
+export interface MergeVoicesToV1Options {
+  scope?: "measure" | "staff" | "score";
+  measureNumber?: number | null;
+  measureNumbers?: number[];
+  staffNumber?: number | null;
+}
+
+export interface MergeVoicesToV1Result {
+  xml: string;
+  changed: boolean;
+  mergedNoteCount: number;
+  touchedMeasures: number[];
+  preservedPolyphonyCount: number;
+}
+
+interface MeasureStreamEvent {
+  startDiv: number;
+  durDiv: number;
+  isRest: boolean;
+  isGrace: boolean;
+  staff: number;
+  voice: string;
+  elements: Element[];
+}
+
+function createDurationJumpEl(doc: Document, tagName: "backup" | "forward", durationDiv: number): Element {
+  const el = doc.createElement(tagName);
+  const durEl = doc.createElement("duration");
+  durEl.textContent = String(Math.max(1, Math.round(durationDiv)));
+  el.appendChild(durEl);
+  return el;
+}
+
+function intervalsOverlapDiv(
+  aStart: number,
+  aDur: number,
+  bStart: number,
+  bDur: number,
+): boolean {
+  if (aDur <= 0 || bDur <= 0) {
+    return Math.abs(aStart - bStart) < 1e-6;
+  }
+  return aStart < bStart + bDur - 1e-6 && bStart < aStart + aDur - 1e-6;
+}
+
+/**
+ * Detect whether the MusicXML score (or a targeted measure/staff) contains any pitched notes
+ * in voices other than Voice 1.
+ */
+export function hasMultiVoiceInXml(
+  xmlStr: string,
+  options?: { measureNumber?: number | null; measureNumbers?: number[]; staffNumber?: number | null },
+): boolean {
+  if (!xmlStr.trim()) return false;
+  const cached = getReadOnlyXmlCache(xmlStr);
+  const doc = cached?.doc ?? parseXmlDoc(xmlStr);
+  if (!doc) return false;
+
+  const measureFilter =
+    options?.measureNumbers && options.measureNumbers.length > 0
+      ? new Set(options.measureNumbers)
+      : options?.measureNumber != null
+        ? new Set([options.measureNumber])
+        : null;
+  const staffFilter = options?.staffNumber ?? null;
+
+  for (const part of Array.from(doc.getElementsByTagName("part"))) {
+    const measures = Array.from(part.getElementsByTagName("measure"));
+    for (let mIdx = 0; mIdx < measures.length; mIdx++) {
+      const mEl = measures[mIdx];
+      const mNum = getMeasureNumber(mEl, mIdx);
+      if (measureFilter && !measureFilter.has(mNum)) continue;
+      for (const noteEl of Array.from(mEl.getElementsByTagName("note"))) {
+        if (noteEl.getElementsByTagName("rest").length > 0) continue;
+        if (staffFilter != null && getNoteStaffNumber(noteEl) !== staffFilter) continue;
+        if (getNoteVoice(noteEl) !== "1") return true;
+      }
+    }
+  }
+  return false;
+}
+
+/**
+ * Consolidate non-overlapping Voice 2+ notes back into Voice 1 per (part, staff, measure),
+ * removing redundant <backup>, <forward>, and Voice 2+ rests while preserving genuine polyphony.
+ */
+export function mergeVoicesToV1InXml(
+  xmlStr: string,
+  options: MergeVoicesToV1Options = {},
+): MergeVoicesToV1Result {
+  const emptyResult: MergeVoicesToV1Result = {
+    xml: xmlStr,
+    changed: false,
+    mergedNoteCount: 0,
+    touchedMeasures: [],
+    preservedPolyphonyCount: 0,
+  };
+  if (!xmlStr.trim()) return emptyResult;
+  const doc = parseXmlDoc(xmlStr);
+  if (!doc) return emptyResult;
+
+  const scope = options.scope ?? (options.measureNumber != null || options.measureNumbers?.length ? "measure" : "score");
+  const measureFilter =
+    scope === "measure"
+      ? options.measureNumbers && options.measureNumbers.length > 0
+        ? new Set(options.measureNumbers)
+        : options.measureNumber != null
+          ? new Set([options.measureNumber])
+          : null
+      : null;
+  const staffFilter =
+    (scope === "staff" || scope === "measure") && options.staffNumber != null
+      ? options.staffNumber
+      : null;
+
+  let anyChanged = false;
+  let mergedNoteCount = 0;
+  let preservedPolyphonyCount = 0;
+  const touchedMeasureSet = new Set<number>();
+
+  for (const part of Array.from(doc.getElementsByTagName("part"))) {
+    const measures = Array.from(part.getElementsByTagName("measure"));
+    for (let mIdx = 0; mIdx < measures.length; mIdx++) {
+      const mEl = measures[mIdx];
+      const mNum = getMeasureNumber(mEl, mIdx);
+      if (measureFilter && !measureFilter.has(mNum)) continue;
+
+      const headerEls: Element[] = [];
+      const barlineEls: Element[] = [];
+      const otherEls: Array<{ el: Element; cursorDiv: number }> = [];
+      const eventsByStaff = new Map<number, MeasureStreamEvent[]>();
+
+      let cursorDiv = 0;
+      let lastNoteStartDiv = 0;
+      let lastEventByStaffVoice = new Map<string, MeasureStreamEvent>();
+
+      for (const child of Array.from(mEl.children)) {
+        const tag = child.tagName.toLowerCase();
+        if (tag === "attributes" || tag === "print") {
+          headerEls.push(child);
+        } else if (tag === "barline") {
+          barlineEls.push(child);
+        } else if (tag === "backup") {
+          const durDiv = Number.parseFloat(child.getElementsByTagName("duration")[0]?.textContent || "0") || 0;
+          cursorDiv = Math.max(0, cursorDiv - durDiv);
+        } else if (tag === "forward") {
+          const durDiv = Number.parseFloat(child.getElementsByTagName("duration")[0]?.textContent || "0") || 0;
+          cursorDiv += Math.max(0, durDiv);
+        } else if (tag === "note") {
+          const isGrace = child.getElementsByTagName("grace").length > 0;
+          const isChord = child.getElementsByTagName("chord").length > 0;
+          const isRest = child.getElementsByTagName("rest").length > 0;
+          const durDiv = isGrace
+            ? 0
+            : Number.parseFloat(child.getElementsByTagName("duration")[0]?.textContent || "0") || 0;
+          const startDiv = isChord ? lastNoteStartDiv : cursorDiv;
+          const staff = getNoteStaffNumber(child);
+          const voice = getNoteVoice(child);
+          const svKey = `${staff}:${voice}`;
+
+          if (isChord && lastEventByStaffVoice.has(svKey)) {
+            lastEventByStaffVoice.get(svKey)!.elements.push(child);
+          } else {
+            const ev: MeasureStreamEvent = {
+              startDiv,
+              durDiv,
+              isRest,
+              isGrace,
+              staff,
+              voice,
+              elements: [child],
+            };
+            const list = eventsByStaff.get(staff) ?? [];
+            list.push(ev);
+            eventsByStaff.set(staff, list);
+            lastEventByStaffVoice.set(svKey, ev);
+          }
+
+          if (!isGrace && !isChord) {
+            lastNoteStartDiv = cursorDiv;
+            cursorDiv += durDiv;
+          }
+        } else {
+          otherEls.push({ el: child, cursorDiv });
+        }
+      }
+
+      if (eventsByStaff.size === 0) continue;
+
+      let measureChanged = false;
+      const rebuiltStreams: Array<{ staff: number; voice: string; events: MeasureStreamEvent[] }> = [];
+      const sortedStaves = Array.from(eventsByStaff.keys()).sort((a, b) => a - b);
+
+      for (const staff of sortedStaves) {
+        const staffEvents = eventsByStaff.get(staff)!;
+        const otherVoiceEvents = staffEvents.filter((e) => e.voice !== "1");
+
+        if (otherVoiceEvents.length === 0 || (staffFilter != null && staff !== staffFilter)) {
+          // Preserve this staff's streams as-is grouped by voice
+          const byVoice = new Map<string, MeasureStreamEvent[]>();
+          for (const ev of staffEvents) {
+            const arr = byVoice.get(ev.voice) ?? [];
+            arr.push(ev);
+            byVoice.set(ev.voice, arr);
+          }
+          for (const v of Array.from(byVoice.keys()).sort((a, b) => Number(a) - Number(b) || a.localeCompare(b))) {
+            rebuiltStreams.push({ staff, voice: v, events: byVoice.get(v)! });
+          }
+          continue;
+        }
+
+        const v1Events = staffEvents.filter((e) => e.voice === "1");
+        const v1Pitched = v1Events.filter((e) => !e.isRest);
+        const v1Rests = v1Events.filter((e) => e.isRest);
+
+        const remainingOtherPitchedByVoice = new Map<string, MeasureStreamEvent[]>();
+        const remainingOtherRestsByVoice = new Map<string, MeasureStreamEvent[]>();
+        let staffChanged = false;
+
+        const sortedOther = [...otherVoiceEvents].sort(
+          (a, b) => a.startDiv - b.startDiv || Number(a.voice) - Number(b.voice),
+        );
+        for (const ev of sortedOther) {
+          if (ev.isRest) {
+            const arr = remainingOtherRestsByVoice.get(ev.voice) ?? [];
+            arr.push(ev);
+            remainingOtherRestsByVoice.set(ev.voice, arr);
+            continue;
+          }
+          const overlapsV1 = v1Pitched.some((p) =>
+            intervalsOverlapDiv(ev.startDiv, ev.durDiv, p.startDiv, p.durDiv),
+          );
+          if (!overlapsV1) {
+            for (const noteEl of ev.elements) {
+              setElementText(doc, noteEl, "voice", "1");
+            }
+            ev.voice = "1";
+            v1Pitched.push(ev);
+            staffChanged = true;
+            mergedNoteCount += ev.elements.length;
+          } else {
+            const arr = remainingOtherPitchedByVoice.get(ev.voice) ?? [];
+            arr.push(ev);
+            remainingOtherPitchedByVoice.set(ev.voice, arr);
+            preservedPolyphonyCount += ev.elements.length;
+          }
+        }
+
+        // Also drop empty Voice 2+ rests if no pitched notes remain in Voice 2+
+        const otherHadRestsOnly =
+          remainingOtherPitchedByVoice.size === 0 &&
+          Array.from(remainingOtherRestsByVoice.values()).some((arr) => arr.length > 0);
+        if (otherHadRestsOnly) {
+          staffChanged = true;
+        }
+
+        if (!staffChanged) {
+          const byVoice = new Map<string, MeasureStreamEvent[]>();
+          for (const ev of staffEvents) {
+            const arr = byVoice.get(ev.voice) ?? [];
+            arr.push(ev);
+            byVoice.set(ev.voice, arr);
+          }
+          for (const v of Array.from(byVoice.keys()).sort((a, b) => Number(a) - Number(b) || a.localeCompare(b))) {
+            rebuiltStreams.push({ staff, voice: v, events: byVoice.get(v)! });
+          }
+          continue;
+        }
+
+        measureChanged = true;
+        const keptV1Rests = v1Rests.filter(
+          (r) => !v1Pitched.some((p) => intervalsOverlapDiv(r.startDiv, r.durDiv, p.startDiv, p.durDiv)),
+        );
+        const v1Final = [...v1Pitched, ...keptV1Rests].sort(
+          (a, b) => a.startDiv - b.startDiv || (a.isRest ? 1 : 0) - (b.isRest ? 1 : 0),
+        );
+        if (v1Final.length > 0) {
+          rebuiltStreams.push({ staff, voice: "1", events: v1Final });
+        }
+
+        for (const v of Array.from(remainingOtherPitchedByVoice.keys()).sort(
+          (a, b) => Number(a) - Number(b) || a.localeCompare(b),
+        )) {
+          const vPitched = remainingOtherPitchedByVoice.get(v)!;
+          const vRests = (remainingOtherRestsByVoice.get(v) ?? []).filter(
+            (r) => !vPitched.some((p) => intervalsOverlapDiv(r.startDiv, r.durDiv, p.startDiv, p.durDiv)),
+          );
+          const vFinal = [...vPitched, ...vRests].sort(
+            (a, b) => a.startDiv - b.startDiv || (a.isRest ? 1 : 0) - (b.isRest ? 1 : 0),
+          );
+          if (vFinal.length > 0) {
+            rebuiltStreams.push({ staff, voice: v, events: vFinal });
+          }
+        }
+      }
+
+      if (!measureChanged) continue;
+
+      anyChanged = true;
+      touchedMeasureSet.add(mNum);
+
+      // Rebuild measure DOM cleanly
+      while (mEl.firstChild) {
+        mEl.removeChild(mEl.firstChild);
+      }
+      for (const h of headerEls) {
+        mEl.appendChild(h);
+      }
+
+      const pendingOthers = [...otherEls].sort((a, b) => a.cursorDiv - b.cursorDiv);
+      let otherIdx = 0;
+      while (otherIdx < pendingOthers.length && pendingOthers[otherIdx].cursorDiv <= 1e-6) {
+        mEl.appendChild(pendingOthers[otherIdx].el);
+        otherIdx++;
+      }
+
+      let prevStreamCursor = 0;
+      rebuiltStreams.forEach((stream, sIdx) => {
+        if (sIdx > 0 && prevStreamCursor > 1e-6) {
+          mEl.appendChild(createDurationJumpEl(doc, "backup", prevStreamCursor));
+        }
+        let streamCursor = 0;
+        const isFirstStream = sIdx === 0;
+        for (const ev of stream.events) {
+          if (isFirstStream) {
+            while (otherIdx < pendingOthers.length && pendingOthers[otherIdx].cursorDiv <= ev.startDiv + 1e-6) {
+              mEl.appendChild(pendingOthers[otherIdx].el);
+              otherIdx++;
+            }
+          }
+          if (ev.startDiv > streamCursor + 1e-6) {
+            mEl.appendChild(createDurationJumpEl(doc, "forward", ev.startDiv - streamCursor));
+            streamCursor = ev.startDiv;
+          }
+          for (const el of ev.elements) {
+            mEl.appendChild(el);
+          }
+          if (!ev.isGrace) {
+            streamCursor += ev.durDiv;
+          }
+        }
+        if (isFirstStream) {
+          while (otherIdx < pendingOthers.length) {
+            mEl.appendChild(pendingOthers[otherIdx].el);
+            otherIdx++;
+          }
+        }
+        prevStreamCursor = streamCursor;
+      });
+
+      while (otherIdx < pendingOthers.length) {
+        mEl.appendChild(pendingOthers[otherIdx].el);
+        otherIdx++;
+      }
+      for (const b of barlineEls) {
+        mEl.appendChild(b);
+      }
+    }
+  }
+
+  if (!anyChanged) {
+    return {
+      ...emptyResult,
+      preservedPolyphonyCount,
+    };
+  }
+  for (const part of Array.from(doc.getElementsByTagName("part"))) {
+    applyAutomaticBeamingToDoc(doc, part);
+  }
+  return {
+    xml: serializeXmlDoc(doc),
+    changed: true,
+    mergedNoteCount,
+    touchedMeasures: Array.from(touchedMeasureSet).sort((a, b) => a - b),
+    preservedPolyphonyCount,
+  };
+}

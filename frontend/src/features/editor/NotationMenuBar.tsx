@@ -131,6 +131,10 @@ export interface NotationMenuBarProps {
   hasMetronome?: boolean;
   metronomeEnabled?: boolean;
   onToggleMetronome?: () => void;
+  hasMultiVoiceInSelection?: boolean;
+  hasMultiVoiceInScore?: boolean;
+  onMergeVoicesSelection?: () => void;
+  onMergeVoicesScore?: () => void;
 }
 
 function cleanItems(
@@ -228,6 +232,10 @@ export function NotationMenuBar({
   hasMetronome = false,
   metronomeEnabled = false,
   onToggleMetronome,
+  hasMultiVoiceInSelection = false,
+  hasMultiVoiceInScore = false,
+  onMergeVoicesSelection,
+  onMergeVoicesScore,
 }: NotationMenuBarProps) {
   const [openMenu, setOpenMenu] = useState<MenuDefinition["id"] | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -533,6 +541,22 @@ export function NotationMenuBar({
           label: "Key Setup & Transposition",
           onSelect: () => onOpenSidebarSection("setup"),
         },
+      (onMergeVoicesSelection || onMergeVoicesScore) && {
+        id: "sep-tools-merge-voices",
+        separator: true as const,
+      },
+      onMergeVoicesSelection && {
+        id: "tools-merge-voices-selection",
+        label: "Merge Voices (Flatten to V1) — Selection",
+        disabled: !canEdit || !hasMultiVoiceInSelection,
+        onSelect: onMergeVoicesSelection,
+      },
+      onMergeVoicesScore && {
+        id: "tools-merge-voices-score",
+        label: "Merge Voices (Flatten to V1) — Whole Score",
+        disabled: !canEdit || !hasMultiVoiceInScore,
+        onSelect: onMergeVoicesScore,
+      },
     ]);
 
     const allDefs: MenuDefinition[] = [
@@ -558,6 +582,8 @@ export function NotationMenuBar({
     formatAvailable,
     hasChords,
     hasMetronome,
+    hasMultiVoiceInScore,
+    hasMultiVoiceInSelection,
     hasSelectedMeasure,
     hasSelection,
     isFocusMode,
@@ -577,6 +603,8 @@ export function NotationMenuBar({
     onCopyMeasure,
     onDeleteSelection,
     onEngineChange,
+    onMergeVoicesScore,
+    onMergeVoicesSelection,
     onNewPlayground,
     onOpenExportCenter,
     onOpenSidebarSection,
