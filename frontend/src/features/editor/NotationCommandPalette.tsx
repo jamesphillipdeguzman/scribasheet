@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useRef, useState, type RefObject } from "react";
 import {
   FlipVertical2,
   HelpCircle,
@@ -102,6 +102,9 @@ export interface NotationCommandPaletteProps {
   midiController?: NotationMidiController;
   onTogglePlay?: () => void;
   onStopPlay?: () => void;
+  metronomePopoverOpen?: boolean;
+  onToggleMetronomePopover?: () => void;
+  metronomeButtonRef?: RefObject<HTMLButtonElement>;
 }
 
 export function formatNotationSelectionReadout(params: {
@@ -220,8 +223,13 @@ export function NotationCommandPalette({
   midiController,
   onTogglePlay,
   onStopPlay,
+  metronomePopoverOpen = false,
+  onToggleMetronomePopover,
+  metronomeButtonRef,
 }: NotationCommandPaletteProps) {
   const [showShortcuts, setShowShortcuts] = useState(false);
+  const localMetronomeBtnRef = useRef<HTMLButtonElement | null>(null);
+  const resolvedMetronomeBtnRef = metronomeButtonRef ?? localMetronomeBtnRef;
 
   const hasSelection = Boolean(selectedTarget);
   const lockedByPlayback = isPlaying;
@@ -533,15 +541,23 @@ export function NotationCommandPalette({
 
               {midiController.hasMetronomeControls && midiController.metronomeSettings && (
                 <button
+                  ref={resolvedMetronomeBtnRef}
                   type="button"
+                  data-testid="notation-metronome-btn"
                   aria-label="Metronome"
-                  aria-pressed={midiController.metronomeSettings.enabled}
-                  title="Toggle Metronome"
-                  onClick={midiController.toggleStandaloneMetronome}
+                  aria-haspopup="dialog"
+                  aria-expanded={metronomePopoverOpen}
+                  aria-pressed={midiController.metronomeSettings.enabled || metronomePopoverOpen}
+                  title="Metronome & Tempo"
+                  onClick={
+                    onToggleMetronomePopover ?? midiController.toggleStandaloneMetronome
+                  }
                   className={`inline-flex h-7 items-center gap-1 rounded border px-1.5 text-[11px] font-medium whitespace-nowrap ${
                     midiController.metronomeSettings.enabled
                       ? "border-amber-400 bg-amber-100 text-amber-950 dark:border-amber-500/40 dark:bg-amber-500/20 dark:text-amber-200"
-                      : "border-stone-300 bg-white text-stone-700 hover:bg-stone-100 dark:border-[#27273A] dark:bg-[#11111B] dark:text-[#A1A1AA]"
+                      : metronomePopoverOpen
+                        ? "border-violet-400 bg-violet-100 text-violet-950 dark:border-violet-500/40 dark:bg-violet-500/20 dark:text-violet-200"
+                        : "border-stone-300 bg-white text-stone-700 hover:bg-stone-100 dark:border-[#27273A] dark:bg-[#11111B] dark:text-[#A1A1AA]"
                   }`}
                 >
                   <Radio className="h-3 w-3" />

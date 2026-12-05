@@ -151,12 +151,24 @@ export function useNotationMidiController({
 
   useEffect(() => {
     if (metronomeEngine.getMode() !== "standalone" || !metronomeSettings) return;
+    if (!metronomeSettings.enabled) {
+      metronomeEngine.stop();
+      return;
+    }
     metronomeEngine.updateStandalone({
       bpm: clampTempoBpm(tempoBpm),
       scoreTimeSignature: timeSignature,
       settings: metronomeSettings,
     });
   }, [tempoBpm, timeSignature, metronomeSettings]);
+
+  useEffect(() => {
+    return () => {
+      if (metronomeEngine.getMode() === "standalone") {
+        metronomeEngine.stop();
+      }
+    };
+  }, []);
 
   const [micStatus, setMicStatus] = useState<MicInputStatus>("idle");
   const [micError, setMicError] = useState<string | null>(null);

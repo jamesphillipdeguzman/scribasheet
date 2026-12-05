@@ -1495,6 +1495,7 @@ export function ProjectStudioPage() {
     keySignature?: string;
     timeSignature?: string;
     tempoBpm?: number;
+    tempoExpression?: string | null;
     clefMode?: PlaygroundClefMode;
   }) => {
     if (!scoreData || !musicxml) return;
@@ -1538,18 +1539,29 @@ export function ProjectStudioPage() {
     );
   };
 
-  const handleTempoChange = (nextBpm: number, measureNumber?: number) => {
+  const handleTempoChange = (
+    nextBpm: number,
+    measureNumber?: number,
+    options?: { expression?: string | null },
+  ) => {
     if (!scoreData || !musicxml) return;
     const bpm = clampTempoBpm(nextBpm, scoreData.tempo_bpm || 120);
     const firstMeasureNum = scoreStructure.measures[0]?.measureNumber ?? (scoreStructure.hasPickup ? 0 : 1);
     const isOpeningTempo = measureNumber === undefined || measureNumber === firstMeasureNum;
 
     if (isOpeningTempo) {
-      handlePlaygroundConfigChange({ tempoBpm: bpm });
+      handlePlaygroundConfigChange({
+        tempoBpm: bpm,
+        tempoExpression: options?.expression,
+      });
       return;
     }
 
-    const nextXml = updateXmlTempoMarking(musicxml, bpm, { measureNumber }) ?? musicxml;
+    const nextXml =
+      updateXmlTempoMarking(musicxml, bpm, {
+        measureNumber,
+        expression: options?.expression,
+      }) ?? musicxml;
     const nextStructure = extractScoreStructure(nextXml, scoreData.time_signature);
     const synced = musicXmlToScoreNotes(nextXml, scoreData.tracks, scoreData.tempo_bpm || 120);
     mutateScore(
@@ -2670,7 +2682,9 @@ export function ProjectStudioPage() {
                       isActiveTab={activeTab === "notation"}
                       metronomeSettings={metronomeSettings}
                       onMetronomeSettingsChange={handleMetronomeSettingsChange}
-                      onTempoChange={(nextBpm, measureNumber) => handleTempoChange(nextBpm, measureNumber)}
+                      onTempoChange={(nextBpm, measureNumber, options) =>
+                        handleTempoChange(nextBpm, measureNumber, options)
+                      }
                       canUndo={undoStack.length > 0}
                       canRedo={redoStack.length > 0}
                       onUndo={handleUndo}

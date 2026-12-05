@@ -5,7 +5,12 @@ import { AlphaTabSheetViewer } from "@/features/editor/AlphaTabSheetViewer";
 import { type ExportFormatId } from "@/features/editor/ExportCenter";
 import { resolveTrackVoiceRole } from "@/features/editor/cascadeUtils";
 import { InlineScoreTextEditor } from "@/features/editor/InlineScoreTextEditor";
-import { type MetronomeSettings } from "@/features/editor/metronome";
+import {
+  loadMetronomeSettings,
+  saveMetronomeSettings,
+  type MetronomeSettings,
+} from "@/features/editor/metronome";
+import { FloatingMetronomePopover } from "@/features/editor/FloatingMetronomePopover";
 import { midiSynth } from "@/features/editor/midiSynth";
 import { ReferenceSplitLayout, type ReferenceSheetSplitConfig } from "@/features/editor/ReferenceSplitLayout";
 import { useTheme } from "@/features/theme/ThemeContext";
@@ -206,7 +211,11 @@ interface SheetMusicViewerProps {
   isActiveTab?: boolean;
   metronomeSettings?: MetronomeSettings;
   onMetronomeSettingsChange?: (next: MetronomeSettings) => void;
-  onTempoChange?: (nextBpm: number, measureNumber?: number) => void;
+  onTempoChange?: (
+    nextBpm: number,
+    measureNumber?: number,
+    options?: { expression?: string | null },
+  ) => void;
   canUndo?: boolean;
   canRedo?: boolean;
   onUndo?: () => void;
@@ -324,6 +333,24 @@ export const SheetMusicViewer = memo(function SheetMusicViewer({
   referenceSheetSplit,
   workspaceConfig,
 }: SheetMusicViewerProps) {
+  const [metronomePopoverOpen, setMetronomePopoverOpen] = useState(false);
+  const metronomeButtonRef = useRef<HTMLButtonElement | null>(null);
+  const [localMetronomeSettings, setLocalMetronomeSettings] = useState<MetronomeSettings>(() =>
+    loadMetronomeSettings(),
+  );
+  const effectiveMetronomeSettings = metronomeSettings ?? localMetronomeSettings;
+  const effectiveOnMetronomeSettingsChange = useCallback(
+    (next: MetronomeSettings) => {
+      if (onMetronomeSettingsChange) {
+        onMetronomeSettingsChange(next);
+      } else {
+        setLocalMetronomeSettings(next);
+        saveMetronomeSettings(next);
+      }
+    },
+    [onMetronomeSettingsChange],
+  );
+
   const [engine, setEngine] = useState<"alphatab" | "osmd">(() =>
     defaultEditMode || isMidiPlayground ? "osmd" : getInitialNotationEngine(defaultEngine),
   );
@@ -2724,10 +2751,63 @@ export const SheetMusicViewer = memo(function SheetMusicViewer({
 
   const activeXmlValue = authoritativeXml ?? resolvedXml ?? musicxml ?? "";
 
+  const extractedTempoMarkings = useMemo(
+    () => extractTempoMarkingsFromXml(activeXmlValue),
+    [activeXmlValue],
+  );
+  const targetTempoMeasureNum = selectedTarget?.measureNumber ?? selectedMeasureNumber ?? null;
+  const activeTempoInfo = useMemo(() => {
+    if (extractedTempoMarkings.length === 0) return null;
+    if (targetTempoMeasureNum !== null) {
+      const exact = extractedTempoMarkings.find((m) => m.measureNumber === targetTempoMeasureNum);
+      if (exact) return exact;
+    }
+    return extractedTempoMarkings[0];
+  }, [extractedTempoMarkings, targetTempoMeasureNum]);
+  const effectiveTempoBpm = onTempoChange
+    ? clampTempoBpm(tempoBpm, 120)
+    : clampTempoBpm(activeTempoInfo?.bpm ?? tempoBpm, 120);
+  const activeTempoExpression = activeTempoInfo?.expression ?? null;
+
+  const handleApplyTempo = useCallback(
+    (nextBpm: number, options?: { expression?: string | null; measureNumber?: number }) => {
+      const clamped = clampTempoBpm(nextBpm, effectiveTempoBpm);
+      const targetMeasure =
+        options?.measureNumber ??
+        selectedTargetRef.current?.measureNumber ??
+        selectedMeasureNumberRef.current ??
+        undefined;
+      if (onTempoChange) {
+        if (options?.expression !== undefined) {
+          onTempoChange(clamped, targetMeasure, { expression: options.expression });
+        } else if (targetMeasure !== undefined) {
+          onTempoChange(clamped, targetMeasure);
+        } else {
+          onTempoChange(clamped);
+        }
+        return;
+      }
+      const currentXml = authoritativeXmlRef.current ?? resolvedXmlRef.current ?? musicxml;
+      if (!currentXml || !onMusicXmlChange) return;
+      const nextXml = updateXmlTempoMarking(currentXml, clamped, {
+        measureNumber: targetMeasure,
+        expression: options?.expression,
+      });
+      if (nextXml) {
+        const label =
+          options?.expression && options.expression.trim()
+            ? `${options.expression.trim()} (♩ = ${clamped})`
+            : `Tempo: ${clamped} BPM`;
+        applyXmlEdit(nextXml, selectedTargetRef.current, label);
+      }
+    },
+    [applyXmlEdit, effectiveTempoBpm, musicxml, onMusicXmlChange, onTempoChange],
+  );
+
   const midiController = useNotationMidiController({
     isActiveTab,
     activeXml: activeXmlValue,
-    tempoBpm,
+    tempoBpm: effectiveTempoBpm,
     timeSignature,
     clefMode,
     activeDuration,
@@ -2741,9 +2821,9 @@ export const SheetMusicViewer = memo(function SheetMusicViewer({
       setActiveDotted(dotted);
     },
     selectedTarget,
-    metronomeSettings,
-    onMetronomeSettingsChange,
-    onTempoChange,
+    metronomeSettings: effectiveMetronomeSettings,
+    onMetronomeSettingsChange: effectiveOnMetronomeSettingsChange,
+    onTempoChange: (nextBpm: number) => handleApplyTempo(nextBpm),
     onCommitXml: (nextXml, nextTarget) => applyXmlEdit(nextXml, nextTarget),
   });
 
@@ -4889,8 +4969,12 @@ export const SheetMusicViewer = memo(function SheetMusicViewer({
       : undefined,
     hasMetronome: midiController.hasMetronomeControls,
     metronomeEnabled: Boolean(midiController.metronomeSettings?.enabled),
+    metronomePopoverOpen,
     onToggleMetronome: midiController.hasMetronomeControls
       ? midiController.toggleStandaloneMetronome
+      : undefined,
+    onToggleMetronomePopover: midiController.hasMetronomeControls
+      ? () => setMetronomePopoverOpen((v) => !v)
       : undefined,
     hasMultiVoiceInSelection:
       (selectedTarget !== null || selectedMeasures.length > 0 || selectedMeasureNumber !== null) &&
@@ -5108,8 +5192,22 @@ export const SheetMusicViewer = memo(function SheetMusicViewer({
           : "flex flex-col gap-1.5 w-full min-w-0 max-w-full rounded-xl border border-stone-200 dark:border-[#27273A] overflow-hidden bg-stone-50/40 dark:bg-[#09090F]"
       }
     >
-      {/* Area 1: Slim Top Menu Bar */}
-      <NotationMenuBar {...commonMenuBarProps} />
+      {/* Area 1: Slim Top Menu Bar + Floating Metronome Anchor */}
+      <div className="relative shrink-0">
+        <NotationMenuBar {...commonMenuBarProps} />
+        <FloatingMetronomePopover
+          open={metronomePopoverOpen}
+          onClose={() => setMetronomePopoverOpen(false)}
+          anchorRef={metronomeButtonRef}
+          tempoBpm={effectiveTempoBpm}
+          activeExpression={activeTempoExpression}
+          onApplyTempo={handleApplyTempo}
+          metronomeSettings={effectiveMetronomeSettings}
+          onChangeMetronomeSettings={effectiveOnMetronomeSettingsChange}
+          onToggleMetronome={midiController.toggleStandaloneMetronome}
+          timeSignature={timeSignature}
+        />
+      </div>
 
       {printError && (
         <div
@@ -5171,6 +5269,9 @@ export const SheetMusicViewer = memo(function SheetMusicViewer({
             midiController={midiController}
             onTogglePlay={onTogglePlay}
             onStopPlay={onStopPlay}
+            metronomePopoverOpen={metronomePopoverOpen}
+            onToggleMetronomePopover={() => setMetronomePopoverOpen((v) => !v)}
+            metronomeButtonRef={metronomeButtonRef}
           />
           {onMusicXmlChange && <NotationMicStatusStrip controller={midiController} />}
         </div>
@@ -5194,7 +5295,7 @@ export const SheetMusicViewer = memo(function SheetMusicViewer({
             onWidthChange={setSidebarWidth}
             scoreTitle={scoreTitle || "Untitled Score"}
             measureCount={effectiveMeasureCount}
-            tempoBpm={Number.isFinite(tempoBpm) ? Math.round(tempoBpm) : 120}
+            tempoBpm={effectiveTempoBpm}
             timeSignature={timeSignature}
             clefMode={clefMode}
             keyFifths={keyFifths}
@@ -5291,6 +5392,8 @@ export const SheetMusicViewer = memo(function SheetMusicViewer({
             onMergeVoicesScore={commonMenuBarProps.onMergeVoicesScore}
             midiController={midiController}
             onTempoChange={onTempoChange}
+            activeTempoExpression={activeTempoExpression}
+            onApplyTempo={handleApplyTempo}
           />
         )}
 

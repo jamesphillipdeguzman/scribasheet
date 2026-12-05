@@ -68,14 +68,17 @@ const QUICK_KEY_PRESETS: Array<{ fifths: number; mode: KeyMode; label: string }>
 
 const TIME_PRESETS = ["4/4", "3/4", "2/4", "6/8", "3/8", "12/8", "2/2", "5/4"];
 
-const TEMPO_PRESETS: Array<{ label: string; bpm: number }> = [
+const SIDEBAR_ITALIAN_TEMPO_MARKINGS: Array<{ label: string; bpm: number }> = [
   { label: "Largo", bpm: 50 },
-  { label: "Adagio", bpm: 68 },
-  { label: "Andante", bpm: 84 },
-  { label: "Moderato", bpm: 104 },
-  { label: "Allegro", bpm: 128 },
-  { label: "Presto", bpm: 168 },
+  { label: "Adagio", bpm: 70 },
+  { label: "Andante", bpm: 88 },
+  { label: "Moderato", bpm: 108 },
+  { label: "Allegro", bpm: 132 },
+  { label: "Vivace", bpm: 156 },
+  { label: "Presto", bpm: 184 },
 ];
+
+const SIDEBAR_NUMERIC_TEMPO_SHORTCUTS: readonly number[] = [80, 100, 120];
 
 export interface NotationInspectorSidebarProps {
   activeTab: NotationInspectorTab;
@@ -159,6 +162,8 @@ export interface NotationInspectorSidebarProps {
   // MIDI & Mic controller
   midiController: NotationMidiController;
   onTempoChange?: (nextBpm: number) => void;
+  activeTempoExpression?: string | null;
+  onApplyTempo?: (nextBpm: number, options?: { expression?: string | null }) => void;
 }
 
 export function NotationInspectorSidebar({
@@ -226,6 +231,8 @@ export function NotationInspectorSidebar({
   onMergeVoicesScore,
   midiController,
   onTempoChange,
+  activeTempoExpression = null,
+  onApplyTempo,
 }: NotationInspectorSidebarProps) {
   const sidebarRef = useRef<HTMLElement | null>(null);
   const [dragging, setDragging] = useState(false);
@@ -421,20 +428,55 @@ export function NotationInspectorSidebar({
               {expandedAccordions.has("tempo") && (
                 <div className="space-y-2 px-2.5 pb-2.5">
                   <div className="grid grid-cols-2 gap-1">
-                    {TEMPO_PRESETS.map((preset) => (
-                      <button
-                        key={preset.label}
-                        type="button"
-                        onClick={() => {
-                          const clamped = clampTempoBpm(preset.bpm);
-                          midiController.applyValidatedBpm(clamped);
-                          onTempoChange?.(clamped);
-                        }}
-                        className={chipBtn(Math.abs(tempoBpm - preset.bpm) <= 2, false)}
-                      >
-                        {preset.label} ({preset.bpm})
-                      </button>
-                    ))}
+                    {SIDEBAR_ITALIAN_TEMPO_MARKINGS.map((preset) => {
+                      const isSelected =
+                        activeTempoExpression?.toLowerCase() === preset.label.toLowerCase();
+                      return (
+                        <button
+                          key={preset.label}
+                          type="button"
+                          data-testid={`sidebar-tempo-${preset.label.toLowerCase()}`}
+                          aria-pressed={isSelected}
+                          onClick={() => {
+                            const clamped = clampTempoBpm(preset.bpm);
+                            if (onApplyTempo) {
+                              onApplyTempo(clamped, { expression: preset.label });
+                            } else {
+                              midiController.applyValidatedBpm(clamped);
+                              onTempoChange?.(clamped);
+                            }
+                          }}
+                          className={chipBtn(isSelected, false)}
+                        >
+                          {preset.label} ({preset.bpm})
+                        </button>
+                      );
+                    })}
+                  </div>
+                  <div className="grid grid-cols-3 gap-1">
+                    {SIDEBAR_NUMERIC_TEMPO_SHORTCUTS.map((bpm) => {
+                      const isSelected = Math.round(tempoBpm) === bpm;
+                      return (
+                        <button
+                          key={`num-${bpm}`}
+                          type="button"
+                          data-testid={`sidebar-tempo-bpm-${bpm}`}
+                          aria-pressed={isSelected}
+                          onClick={() => {
+                            const clamped = clampTempoBpm(bpm);
+                            if (onApplyTempo) {
+                              onApplyTempo(clamped);
+                            } else {
+                              midiController.applyValidatedBpm(clamped);
+                              onTempoChange?.(clamped);
+                            }
+                          }}
+                          className={chipBtn(isSelected, false)}
+                        >
+                          ♩ = {bpm}
+                        </button>
+                      );
+                    })}
                   </div>
                   {onAddTempoMarking && (
                     <button

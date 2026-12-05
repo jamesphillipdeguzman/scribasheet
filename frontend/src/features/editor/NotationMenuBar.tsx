@@ -130,7 +130,9 @@ export interface NotationMenuBarProps {
   onToggleMicInput?: () => void;
   hasMetronome?: boolean;
   metronomeEnabled?: boolean;
+  metronomePopoverOpen?: boolean;
   onToggleMetronome?: () => void;
+  onToggleMetronomePopover?: () => void;
   hasMultiVoiceInSelection?: boolean;
   hasMultiVoiceInScore?: boolean;
   onMergeVoicesSelection?: () => void;
@@ -231,7 +233,9 @@ export function NotationMenuBar({
   onToggleMicInput,
   hasMetronome = false,
   metronomeEnabled = false,
+  metronomePopoverOpen = false,
   onToggleMetronome,
+  onToggleMetronomePopover,
   hasMultiVoiceInSelection = false,
   hasMultiVoiceInScore = false,
   onMergeVoicesSelection,
@@ -529,11 +533,11 @@ export function NotationMenuBar({
         onSelect: onToggleMicInput,
       },
       hasMetronome &&
-        onToggleMetronome && {
+        (onToggleMetronomePopover || onToggleMetronome) && {
           id: "tools-metronome",
           label: "Metronome",
-          checked: metronomeEnabled,
-          onSelect: onToggleMetronome,
+          checked: onToggleMetronomePopover ? metronomePopoverOpen : metronomeEnabled,
+          onSelect: onToggleMetronomePopover ?? onToggleMetronome!,
         },
       onOpenSidebarSection &&
         onApplyKeyChange && {
@@ -589,6 +593,7 @@ export function NotationMenuBar({
     isFocusMode,
     isPrintingPdf,
     metronomeEnabled,
+    metronomePopoverOpen,
     micActive,
     midiConnected,
     midiSupported,
@@ -618,6 +623,7 @@ export function NotationMenuBar({
     onToggleChordSymbols,
     onToggleFollowCursor,
     onToggleMetronome,
+    onToggleMetronomePopover,
     onToggleMicInput,
     onToggleMidiConnection,
     onToggleMixer,

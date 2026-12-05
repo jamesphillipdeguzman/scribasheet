@@ -1847,11 +1847,32 @@ export function applyKeySignatureToMusicXml(
   return { xml: serializeXmlDoc(doc), semitoneDelta };
 }
 
+export interface ItalianTempoMarking {
+  label: string;
+  defaultBpm: number;
+}
+
+export const ITALIAN_TEMPO_MARKINGS: readonly ItalianTempoMarking[] = [
+  { label: "Larghissimo", defaultBpm: 24 },
+  { label: "Grave", defaultBpm: 40 },
+  { label: "Largo", defaultBpm: 50 },
+  { label: "Lento", defaultBpm: 55 },
+  { label: "Adagio", defaultBpm: 70 },
+  { label: "Andante", defaultBpm: 88 },
+  { label: "Moderato", defaultBpm: 108 },
+  { label: "Allegretto", defaultBpm: 116 },
+  { label: "Allegro", defaultBpm: 132 },
+  { label: "Vivace", defaultBpm: 156 },
+  { label: "Presto", defaultBpm: 184 },
+  { label: "Prestissimo", defaultBpm: 208 },
+];
+
 export interface XmlTempoMarkingInfo {
   measureNumber: number;
   bpm: number;
   beatUnit: string;
   dotted: boolean;
+  expression?: string;
 }
 
 const TEMPO_BEAT_UNIT_QUARTERS: Record<string, number> = {
@@ -1868,6 +1889,7 @@ function getTempoDirectionInfo(dirEl: Element): {
   beatUnit: string;
   dotted: boolean;
   unitQuarters: number;
+  expression: string | null;
 } | null {
   const metEl = dirEl.getElementsByTagName("metronome")[0];
   const soundEl = dirEl.getElementsByTagName("sound")[0];
@@ -1879,10 +1901,14 @@ function getTempoDirectionInfo(dirEl: Element): {
   let unitQuarters = TEMPO_BEAT_UNIT_QUARTERS[beatUnit] ?? 1;
   if (dotted) unitQuarters *= 1.5;
 
+  const wordsEl = dirEl.getElementsByTagName("words")[0];
+  const rawExpression = wordsEl?.textContent?.trim() || "";
+  const expression = rawExpression.length > 0 ? rawExpression : null;
+
   if (rawSound) {
     const parsed = Number.parseFloat(rawSound.trim());
     if (Number.isFinite(parsed) && parsed > 0) {
-      return { bpm: clampTempoBpm(parsed), beatUnit, dotted, unitQuarters };
+      return { bpm: clampTempoBpm(parsed), beatUnit, dotted, unitQuarters, expression };
     }
   }
   const perMinText = metEl?.getElementsByTagName("per-minute")[0]?.textContent;
@@ -1894,6 +1920,7 @@ function getTempoDirectionInfo(dirEl: Element): {
         beatUnit,
         dotted,
         unitQuarters,
+        expression,
       };
     }
   }
@@ -1924,6 +1951,7 @@ export function extractTempoMarkingsFromXml(xmlStr: string | null | undefined): 
           bpm: info.bpm,
           beatUnit: info.beatUnit,
           dotted: info.dotted,
+          ...(info.expression ? { expression: info.expression } : {}),
         });
         break;
       }
@@ -1932,7 +1960,49 @@ export function extractTempoMarkingsFromXml(xmlStr: string | null | undefined): 
   return result;
 }
 
-function applyTempoToTargetMeasure(doc: Document, targetMeasure: Element, rawBpm: number): void {
+function setOrClearTempoDirectionWords(
+  doc: Document,
+  dirEl: Element,
+  expression: string | null | undefined,
+): void {
+  if (expression === undefined) return;
+  const trimmed = typeof expression === "string" ? expression.trim() : "";
+
+  const existingWordsDirTypes = Array.from(dirEl.children).filter(
+    (c) =>
+      c.tagName.toLowerCase() === "direction-type" &&
+      c.getElementsByTagName("words").length > 0 &&
+      c.getElementsByTagName("metronome").length === 0,
+  );
+
+  if (!trimmed) {
+    for (const dt of existingWordsDirTypes) {
+      dirEl.removeChild(dt);
+    }
+    return;
+  }
+
+  if (existingWordsDirTypes.length > 0) {
+    setElementText(doc, existingWordsDirTypes[0], "words", trimmed);
+    for (let i = 1; i < existingWordsDirTypes.length; i++) {
+      dirEl.removeChild(existingWordsDirTypes[i]);
+    }
+    return;
+  }
+
+  const wordsDirType = doc.createElement("direction-type");
+  const wordsEl = doc.createElement("words");
+  wordsEl.textContent = trimmed;
+  wordsDirType.appendChild(wordsEl);
+  dirEl.insertBefore(wordsDirType, dirEl.firstChild);
+}
+
+function applyTempoToTargetMeasure(
+  doc: Document,
+  targetMeasure: Element,
+  rawBpm: number,
+  options?: { expression?: string | null },
+): void {
   const bpm = clampTempoBpm(rawBpm);
   const tempoDirs = Array.from(targetMeasure.children).filter(
     (c) =>
@@ -1945,6 +2015,9 @@ function applyTempoToTargetMeasure(doc: Document, targetMeasure: Element, rawBpm
   });
 
   if (existingTempoDir) {
+    if (!existingTempoDir.getAttribute("placement")) {
+      existingTempoDir.setAttribute("placement", "above");
+    }
     const info = getTempoDirectionInfo(existingTempoDir);
     const perMinBpm =
       info && info.unitQuarters > 0 && Math.abs(info.unitQuarters - 1) > 0.001
@@ -1963,6 +2036,7 @@ function applyTempoToTargetMeasure(doc: Document, targetMeasure: Element, rawBpm
       existingTempoDir.insertBefore(dirType, existingTempoDir.firstChild);
     }
     setElementText(doc, metEl, "per-minute", String(perMinBpm));
+    setOrClearTempoDirectionWords(doc, existingTempoDir, options?.expression);
 
     let soundEl = existingTempoDir.getElementsByTagName("sound")[0];
     if (!soundEl) {
@@ -1975,6 +2049,13 @@ function applyTempoToTargetMeasure(doc: Document, targetMeasure: Element, rawBpm
 
   const dir = doc.createElement("direction");
   dir.setAttribute("placement", "above");
+  if (typeof options?.expression === "string" && options.expression.trim().length > 0) {
+    const wordsDirType = doc.createElement("direction-type");
+    const wordsEl = doc.createElement("words");
+    wordsEl.textContent = options.expression.trim();
+    wordsDirType.appendChild(wordsEl);
+    dir.appendChild(wordsDirType);
+  }
   const dirType = doc.createElement("direction-type");
   const metEl = doc.createElement("metronome");
   metEl.setAttribute("parentheses", "no");
@@ -2002,13 +2083,13 @@ function applyTempoToTargetMeasure(doc: Document, targetMeasure: Element, rawBpm
 }
 
 /**
- * Update a single measure's MusicXML tempo marking (<sound tempo> and <metronome><per-minute>)
- * without altering unrelated measures, notes, or durations.
+ * Update a single measure's MusicXML tempo marking (<sound tempo>, <metronome><per-minute>,
+ * and optional Italian <words> expression) without altering unrelated measures, notes, or durations.
  */
 export function updateXmlTempoMarking(
   xmlStr: string,
   tempoBpm: number,
-  options?: { measureNumber?: number },
+  options?: { measureNumber?: number; expression?: string | null },
 ): string | null {
   const doc = parseXmlDoc(xmlStr);
   if (!doc) return null;
@@ -2027,7 +2108,7 @@ export function updateXmlTempoMarking(
     if (matched) targetMeasure = matched;
   }
 
-  applyTempoToTargetMeasure(doc, targetMeasure, tempoBpm);
+  applyTempoToTargetMeasure(doc, targetMeasure, tempoBpm, { expression: options?.expression });
   return serializeXmlDoc(doc);
 }
 
@@ -2037,6 +2118,7 @@ export function updateXmlScoreHeader(
     keySignature?: string;
     timeSignature?: string;
     tempoBpm?: number;
+    tempoExpression?: string | null;
     clefMode?: PlaygroundClefMode;
   },
 ): string | null {
@@ -2102,7 +2184,9 @@ export function updateXmlScoreHeader(
   }
 
   if (options.tempoBpm !== undefined) {
-    applyTempoToTargetMeasure(doc, m1, options.tempoBpm);
+    applyTempoToTargetMeasure(doc, m1, options.tempoBpm, {
+      expression: options.tempoExpression,
+    });
   }
 
   if (options.clefMode !== undefined) {
