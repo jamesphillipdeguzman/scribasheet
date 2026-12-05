@@ -1,5 +1,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { clampKeyFifths, spellMidiPitch } from "@/lib/keySignature";
+import {
+  clampGrandStaffSplitMidi,
+  loadGrandStaffSplitMidi,
+  saveGrandStaffSplitMidi,
+} from "@/features/editor/grandStaffRouting";
 import { createLivePitchNoteTracker, type LivePitchFrameResult } from "@/utils/livePitchNoteTracker";
 import { acquireExclusiveMic, releaseExclusiveMic } from "@/utils/micCoordinator";
 import { DEFAULT_TUNER_FFT_SIZE } from "@/utils/pitchTuner";
@@ -156,6 +161,14 @@ export function useNotationMidiController({
   const [snapMode, setSnapMode] = useState<SnapGridMode>("1/16");
   const [targetStaff, setTargetStaff] = useState<1 | 2>(1);
   const [singleStaffLock, setSingleStaffLock] = useState<boolean>(false);
+  const [splitPointMidi, setSplitPointMidiState] = useState<number>(() =>
+    loadGrandStaffSplitMidi(),
+  );
+  const setSplitPointMidi = useCallback((nextMidi: number) => {
+    const clamped = clampGrandStaffSplitMidi(nextMidi);
+    setSplitPointMidiState(clamped);
+    saveGrandStaffSplitMidi(clamped);
+  }, []);
   const [recordingHud, setRecordingHud] = useState<LiveRecordingHudState>({
     active: false,
     countingIn: false,
@@ -273,6 +286,8 @@ export function useNotationMidiController({
   onPreviewRecordingXmlRef.current = onPreviewRecordingXml;
   const singleStaffLockRef = useRef(singleStaffLock);
   singleStaffLockRef.current = singleStaffLock;
+  const splitPointMidiRef = useRef(splitPointMidi);
+  splitPointMidiRef.current = splitPointMidi;
   const timeSignatureRef = useRef(timeSignature);
   timeSignatureRef.current = timeSignature;
 
@@ -314,6 +329,9 @@ export function useNotationMidiController({
         isRest: restInputModeRef.current,
         voice: activeVoiceRef.current,
         staffNumber: effectiveStaff,
+        clefMode: clefModeRef.current,
+        singleStaffLock: singleStaffLockRef.current,
+        splitPointMidi: splitPointMidiRef.current,
         cursorTarget: selectedTargetRef.current,
       });
       if (res) {
@@ -338,12 +356,15 @@ export function useNotationMidiController({
       isRest: restInputMode,
       voice: activeVoice,
       staffNumber: effectiveStaff,
+      clefMode,
+      singleStaffLock,
+      splitPointMidi,
       cursorTarget: selectedTargetRef.current,
     });
     if (res) {
       onCommitXml(res.xml, res.nextCursorTarget);
     }
-  }, [activeDuration, activeDotted, activeVoice, clefMode, onCommitXml, restInputMode, targetStaff]);
+  }, [activeDuration, activeDotted, activeVoice, clefMode, onCommitXml, restInputMode, singleStaffLock, splitPointMidi, targetStaff]);
 
   const computeRecordingBarBeat = useCallback((elapsedSec: number) => {
     const safeBpm = clampTempoBpm(tempoBpmRef.current, 120);
@@ -395,6 +416,7 @@ export function useNotationMidiController({
         clefMode: clefModeRef.current,
         singleStaffLock: singleStaffLockRef.current,
         lockedStaff: targetStaffRef.current,
+        splitPointMidi: splitPointMidiRef.current,
       });
       if (epoch !== recordingEpochRef.current) return;
       const effectiveClefMode: PlaygroundClefMode =
@@ -406,6 +428,7 @@ export function useNotationMidiController({
         clefMode: effectiveClefMode,
         singleStaffLock: singleStaffLockRef.current,
         lockedStaff: targetStaffRef.current,
+        splitPointMidi: splitPointMidiRef.current,
         autoSlursTies: autoSlursTiesRef.current,
       });
       if (nextXml && epoch === recordingEpochRef.current) {
@@ -423,6 +446,19 @@ export function useNotationMidiController({
       flushLiveEngravingPreview(epoch);
     }, 90);
   }, [flushLiveEngravingPreview]);
+
+  useEffect(() => {
+    if (!isRecording || countingIn) return;
+    flushLiveEngravingPreview(recordingEpochRef.current);
+  }, [
+    isRecording,
+    countingIn,
+    clefMode,
+    singleStaffLock,
+    targetStaff,
+    splitPointMidi,
+    flushLiveEngravingPreview,
+  ]);
 
   const stopRecordingInternal = useCallback(
     (commit: boolean) => {
@@ -465,6 +501,7 @@ export function useNotationMidiController({
           clefMode,
           singleStaffLock: singleStaffLockRef.current,
           lockedStaff: targetStaffRef.current,
+          splitPointMidi: splitPointMidiRef.current,
         });
         const effectiveClefMode: PlaygroundClefMode =
           micActiveRef.current || recordingUsedMicRef.current ? "treble" : clefMode;
@@ -475,6 +512,7 @@ export function useNotationMidiController({
           clefMode: effectiveClefMode,
           singleStaffLock: singleStaffLockRef.current,
           lockedStaff: targetStaffRef.current,
+          splitPointMidi: splitPointMidiRef.current,
           autoSlursTies: autoSlursTiesRef.current,
         });
         if (nextXml) {
@@ -1085,6 +1123,8 @@ export function useNotationMidiController({
     setTargetStaff,
     singleStaffLock,
     setSingleStaffLock,
+    splitPointMidi,
+    setSplitPointMidi,
     recordingHud,
     handleNoteOn,
     handleNoteOff,

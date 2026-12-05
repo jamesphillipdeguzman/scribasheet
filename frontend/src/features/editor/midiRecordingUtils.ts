@@ -1,4 +1,8 @@
 import type { ScoreNote } from "@/types/api";
+import {
+  DEFAULT_GRAND_STAFF_SPLIT_MIDI,
+  resolveGrandStaffForPitch,
+} from "@/features/editor/grandStaffRouting";
 import { quantizeMusicalNotes } from "@/features/editor/intelligentQuantizer";
 
 export type SnapGridMode = "1/16" | "1/8" | "off";
@@ -70,12 +74,14 @@ export function buildQuantizedRecordedNotes(
 ): RecordedScoreNote[] {
   if (rawNotes.length === 0) return [];
 
-  const splitPoint = options.splitPointMidi ?? 60;
-  const resolveStaff = (pitchMidi: number): number => {
-    if (options.singleStaffLock) return options.lockedStaff ?? 1;
-    if (options.clefMode === "grand") return pitchMidi >= splitPoint ? 1 : 2;
-    return options.lockedStaff ?? 1;
-  };
+  const splitPoint = options.splitPointMidi ?? DEFAULT_GRAND_STAFF_SPLIT_MIDI;
+  const resolveStaff = (pitchMidi: number): 1 | 2 =>
+    resolveGrandStaffForPitch(pitchMidi, {
+      clefMode: options.clefMode,
+      lockRecordingToSelectedStaff: options.singleStaffLock,
+      activeInputStaff: options.lockedStaff,
+      splitPointMidi: splitPoint,
+    });
 
   if (options.snapMode === "off") {
     return rawNotes.map((raw, idx) => {

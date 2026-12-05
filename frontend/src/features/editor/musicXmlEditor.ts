@@ -12,6 +12,11 @@ import {
 } from "@/features/editor/musicXmlStructure";
 import type { RecordedScoreNote, SnapGridMode } from "@/features/editor/midiRecordingUtils";
 import {
+  clampGrandStaffSplitMidi,
+  DEFAULT_GRAND_STAFF_SPLIT_MIDI,
+  resolveGrandStaffForPitch,
+} from "@/features/editor/grandStaffRouting";
+import {
   clampKeyFifths,
   computeShortestKeyInterval,
   formatKeySignatureName,
@@ -4233,6 +4238,9 @@ export function insertStepMidiNotesIntoXml(
     isRest?: boolean;
     voice?: "1" | "2";
     staffNumber?: 1 | 2;
+    clefMode?: PlaygroundClefMode;
+    singleStaffLock?: boolean;
+    splitPointMidi?: number;
     cursorTarget?: XmlNoteTarget | null;
   },
 ): { xml: string; insertedTarget: XmlNoteTarget | null; nextCursorTarget: XmlNoteTarget | null } | null {
@@ -4246,8 +4254,67 @@ export function insertStepMidiNotesIntoXml(
 
   const hasTwoStaves =
     Number.parseInt(partEl.getElementsByTagName("staves")[0]?.textContent || "1", 10) >= 2;
-  const targetStaff: number | null = hasTwoStaves ? options.staffNumber ?? options.cursorTarget?.staffNumber ?? 1 : null;
-  const targetVoice = options.voice || (targetStaff === 2 ? "2" : "1");
+
+  // Authoritative Grand Staff pitch routing for Step Input when not resting and two staves exist
+  let effectiveOptions = options;
+  if (hasTwoStaves && !options.isRest && options.pitchesMidi.length > 0) {
+    const effectiveClef: PlaygroundClefMode = options.clefMode ?? "grand";
+    const splitPoint = clampGrandStaffSplitMidi(
+      options.splitPointMidi ?? DEFAULT_GRAND_STAFF_SPLIT_MIDI,
+    );
+    const resolvedActiveStaff: 1 | 2 =
+      options.staffNumber ?? (options.cursorTarget?.staffNumber === 2 ? 2 : 1);
+    const routingOpts = {
+      clefMode: effectiveClef,
+      lockRecordingToSelectedStaff: options.singleStaffLock,
+      activeInputStaff: resolvedActiveStaff,
+      splitPointMidi: splitPoint,
+    };
+    const staff1Pitches = options.pitchesMidi.filter(
+      (p) => resolveGrandStaffForPitch(p, routingOpts) === 1,
+    );
+    const staff2Pitches = options.pitchesMidi.filter(
+      (p) => resolveGrandStaffForPitch(p, routingOpts) === 2,
+    );
+
+    if (staff1Pitches.length > 0 && staff2Pitches.length > 0) {
+      const res1 = insertStepMidiNotesIntoXml(xmlStr, {
+        ...options,
+        pitchesMidi: staff1Pitches,
+        staffNumber: 1,
+        singleStaffLock: true,
+        cursorTarget:
+          options.cursorTarget?.staffNumber === 1 ? options.cursorTarget : null,
+      });
+      if (!res1) return null;
+      const res2 = insertStepMidiNotesIntoXml(res1.xml, {
+        ...options,
+        pitchesMidi: staff2Pitches,
+        staffNumber: 2,
+        singleStaffLock: true,
+        cursorTarget:
+          options.cursorTarget?.staffNumber === 2 ? options.cursorTarget : null,
+      });
+      return res2 ?? res1;
+    }
+
+    const routedStaff: 1 | 2 = staff2Pitches.length > 0 ? 2 : 1;
+    const cursorMatchesStaff =
+      !options.cursorTarget ||
+      options.cursorTarget.staffNumber === undefined ||
+      options.cursorTarget.staffNumber === routedStaff;
+    effectiveOptions = {
+      ...options,
+      staffNumber: routedStaff,
+      voice: routedStaff === 2 && !options.voice ? "2" : options.voice,
+      cursorTarget: cursorMatchesStaff ? options.cursorTarget : null,
+    };
+  }
+
+  const targetStaff: number | null = hasTwoStaves
+    ? effectiveOptions.staffNumber ?? effectiveOptions.cursorTarget?.staffNumber ?? 1
+    : null;
+  const targetVoice = effectiveOptions.voice || (targetStaff === 2 ? "2" : "1");
 
   const divisions = ensurePartDivisionsAtLeast(doc, partEl, 0, 48);
   const { fifths } = getEffectiveDivisionsAndFifths(partEl, 0);
@@ -4257,8 +4324,8 @@ export function insertStepMidiNotesIntoXml(
   }
   const insertDivs = Math.max(1, Math.round(rawDurDivs));
 
-  let targetMatch: TargetMatch | null = options.cursorTarget
-    ? findTargetNoteElement(doc, options.cursorTarget)
+  let targetMatch: TargetMatch | null = effectiveOptions.cursorTarget
+    ? findTargetNoteElement(doc, effectiveOptions.cursorTarget)
     : null;
 
   if (!targetMatch) {
@@ -4631,7 +4698,9 @@ export function mergeLiveMidiRecordingIntoXml(
   const hasTwoStaves =
     options.clefMode === "grand" ||
     Number.parseInt(nextPart.getElementsByTagName("staves")[0]?.textContent || "1", 10) >= 2;
-  const splitMidi = options.splitPointMidi ?? 60;
+  const splitMidi = clampGrandStaffSplitMidi(
+    options.splitPointMidi ?? DEFAULT_GRAND_STAFF_SPLIT_MIDI,
+  );
   const isPercussion = Array.from(nextPart.getElementsByTagName("sign")).some(
     (s) => (s.textContent || "").trim().toLowerCase() === "percussion",
   );
@@ -4752,14 +4821,30 @@ export function mergeLiveMidiRecordingIntoXml(
     }
   };
 
-  if (hasTwoStaves && !options.singleStaffLock) {
-    const rhEvents = quantizedEvents.filter((e) => (e.staffNumber ?? (e.pitchMidi >= splitMidi ? 1 : 2)) === 1);
-    const lhEvents = quantizedEvents.filter((e) => (e.staffNumber ?? (e.pitchMidi >= splitMidi ? 1 : 2)) === 2);
+  if (hasTwoStaves) {
+    const effectiveClef: PlaygroundClefMode = options.clefMode ?? "grand";
+    const rhEvents = quantizedEvents.filter(
+      (e) =>
+        (e.staffNumber ??
+          resolveGrandStaffForPitch(e.pitchMidi, {
+            clefMode: effectiveClef,
+            lockRecordingToSelectedStaff: options.singleStaffLock,
+            activeInputStaff: options.lockedStaff,
+            splitPointMidi: splitMidi,
+          })) === 1,
+    );
+    const lhEvents = quantizedEvents.filter(
+      (e) =>
+        (e.staffNumber ??
+          resolveGrandStaffForPitch(e.pitchMidi, {
+            clefMode: effectiveClef,
+            lockRecordingToSelectedStaff: options.singleStaffLock,
+            activeInputStaff: options.lockedStaff,
+            splitPointMidi: splitMidi,
+          })) === 2,
+    );
     staffLaneGroupsMap.set("1:1", prepareStaffLaneGroups(rhEvents));
     staffLaneGroupsMap.set("2:2", prepareStaffLaneGroups(lhEvents));
-  } else if (hasTwoStaves && options.singleStaffLock) {
-    const locked = options.lockedStaff === 2 ? 2 : 1;
-    staffLaneGroupsMap.set(locked === 2 ? "2:2" : "1:1", prepareStaffLaneGroups(quantizedEvents));
   } else {
     staffLaneGroupsMap.set("1:1", prepareStaffLaneGroups(quantizedEvents));
   }

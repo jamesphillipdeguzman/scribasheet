@@ -30,6 +30,11 @@ import {
   type PendingOverflowWarning,
 } from "@/features/editor/MeasureMeterControl";
 import { type SnapGridMode } from "@/features/editor/midiRecordingUtils";
+import {
+  formatGrandStaffSplitLabel,
+  GRAND_STAFF_SPLIT_PRESETS,
+  isGrandStaffAutoSplitActive,
+} from "@/features/editor/grandStaffRouting";
 import { formatMeasureRanges } from "@/features/editor/measureSelectionUtils";
 import {
   type EditableNoteType,
@@ -912,7 +917,7 @@ export function NotationInspectorSidebar({
                 )}
               </div>
 
-              {midiController.clefMode === "grand" && (
+              {midiController.clefMode === "grand" ? (
                 <div className="space-y-1.5">
                   <label className="block space-y-1">
                     <span className="text-[11px] text-stone-600 dark:text-[#A1A1AA]">
@@ -931,14 +936,53 @@ export function NotationInspectorSidebar({
                   <label className="flex items-center gap-2 text-[11px] text-stone-700 dark:text-[#C4C4D4]">
                     <input
                       type="checkbox"
-                      aria-label="Single-staff lock"
+                      aria-label="Lock recording to selected staff"
                       data-testid="midi-single-staff-lock"
                       checked={midiController.singleStaffLock}
                       onChange={(e) => midiController.setSingleStaffLock(e.target.checked)}
                       className="rounded border-stone-300 accent-violet-600"
                     />
-                    <span>Lock recording to selected staff (disable C4 auto-split)</span>
+                    <span>Lock recording to selected staff</span>
                   </label>
+                  <div
+                    data-testid="grand-staff-split-status"
+                    className="rounded border border-stone-200 bg-stone-50 px-2 py-1.5 text-[11px] text-stone-700 dark:border-[#27273A] dark:bg-[#09090F] dark:text-[#C4C4D4]"
+                  >
+                    {isGrandStaffAutoSplitActive({
+                      clefMode: midiController.clefMode,
+                      lockRecordingToSelectedStaff: midiController.singleStaffLock,
+                    }) ? (
+                      <div className="space-y-1">
+                        <div className="font-medium text-stone-800 dark:text-[#E4E4F0]">
+                          Split: {formatGrandStaffSplitLabel(midiController.splitPointMidi)}
+                        </div>
+                        <select
+                          aria-label="Grand staff split point"
+                          data-testid="grand-staff-split-select"
+                          value={midiController.splitPointMidi}
+                          onChange={(e) => midiController.setSplitPointMidi(Number(e.target.value))}
+                          className="h-6 w-full rounded border border-stone-300 bg-white px-1.5 text-[11px] text-stone-900 dark:border-[#27273A] dark:bg-[#181825] dark:text-[#F5F3FF]"
+                        >
+                          {GRAND_STAFF_SPLIT_PRESETS.map((preset) => (
+                            <option key={preset.midi} value={preset.midi}>
+                              {preset.label}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                    ) : (
+                      <div className="text-stone-500 dark:text-[#A1A1AA]">
+                        Auto-split inactive (locked to Staff {midiController.targetStaff})
+                      </div>
+                    )}
+                  </div>
+                </div>
+              ) : (
+                <div
+                  data-testid="grand-staff-split-status"
+                  className="text-[11px] text-stone-500 dark:text-[#A1A1AA]"
+                >
+                  Auto-split inactive (single-staff layout)
                 </div>
               )}
 
