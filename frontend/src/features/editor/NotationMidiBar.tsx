@@ -26,14 +26,50 @@ export function NotationMicStatusStrip({ controller }: { controller: NotationMid
     stopMicInput,
     midiStatusNote,
     webMidi,
+    isRecording,
+    countingIn,
+    recordingHud,
+    tempoBpm,
   } = controller;
 
-  if (!micActive && !micError && !midiStatusNote && !webMidi.errorMessage) {
+  if (!micActive && !micError && !isRecording && !midiStatusNote && !webMidi.errorMessage) {
     return null;
   }
 
   return (
     <div className="flex flex-col gap-1">
+      {isRecording && (
+        <div
+          data-testid="live-recording-hud"
+          className="w-full flex flex-wrap items-center justify-between gap-2 rounded-lg border border-red-300/80 bg-red-50/80 px-2.5 py-1.5 text-[11px] text-red-950 dark:border-red-500/35 dark:bg-red-500/10 dark:text-red-100"
+        >
+          <div className="flex flex-wrap items-center gap-2.5">
+            <span className="inline-flex items-center gap-1.5 font-bold tracking-wide">
+              <span className="h-2 w-2 rounded-full bg-red-500 animate-pulse" />
+              {countingIn ? "COUNT-IN" : "RECORDING"}
+            </span>
+            <span
+              data-testid="recording-hud-active-notes"
+              className="font-mono font-semibold text-stone-900 dark:text-white"
+            >
+              {recordingHud.activePitches.length > 0
+                ? recordingHud.activePitches
+                    .map((p) => spellMidiPitch(p, keyFifths).label)
+                    .join("  ")
+                : recordingHud.recentNotes.length > 0
+                  ? recordingHud.recentNotes.map((n) => n.label).join("  ")
+                  : "Waiting for MIDI notes..."}
+            </span>
+          </div>
+          <div className="flex flex-wrap items-center gap-2 font-mono text-[11px]">
+            <span data-testid="recording-hud-position">
+              m.{recordingHud.currentMeasure} • beat {recordingHud.currentBeat}
+            </span>
+            <span>{Math.round(tempoBpm)} BPM</span>
+            <span>{recordingHud.elapsedSec.toFixed(1)}s</span>
+          </div>
+        </div>
+      )}
       {(micActive || micError) && (
         <div
           data-testid="notation-mic-panel"

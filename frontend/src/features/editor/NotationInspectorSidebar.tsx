@@ -913,20 +913,33 @@ export function NotationInspectorSidebar({
               </div>
 
               {midiController.clefMode === "grand" && (
-                <label className="block space-y-1">
-                  <span className="text-[11px] text-stone-600 dark:text-[#A1A1AA]">
-                    Active Input Staff
-                  </span>
-                  <select
-                    aria-label="Step input target staff"
-                    value={midiController.targetStaff}
-                    onChange={(e) => midiController.setTargetStaff(e.target.value === "2" ? 2 : 1)}
-                    className="h-7 w-full rounded border border-stone-300 bg-white px-2 text-[11px] text-stone-900 dark:border-[#27273A] dark:bg-[#181825] dark:text-[#F5F3FF]"
-                  >
-                    <option value={1}>Staff 1 (Treble)</option>
-                    <option value={2}>Staff 2 (Bass)</option>
-                  </select>
-                </label>
+                <div className="space-y-1.5">
+                  <label className="block space-y-1">
+                    <span className="text-[11px] text-stone-600 dark:text-[#A1A1AA]">
+                      Active Input Staff
+                    </span>
+                    <select
+                      aria-label="Step input target staff"
+                      value={midiController.targetStaff}
+                      onChange={(e) => midiController.setTargetStaff(e.target.value === "2" ? 2 : 1)}
+                      className="h-7 w-full rounded border border-stone-300 bg-white px-2 text-[11px] text-stone-900 dark:border-[#27273A] dark:bg-[#181825] dark:text-[#F5F3FF]"
+                    >
+                      <option value={1}>Staff 1 (Treble)</option>
+                      <option value={2}>Staff 2 (Bass)</option>
+                    </select>
+                  </label>
+                  <label className="flex items-center gap-2 text-[11px] text-stone-700 dark:text-[#C4C4D4]">
+                    <input
+                      type="checkbox"
+                      aria-label="Single-staff lock"
+                      data-testid="midi-single-staff-lock"
+                      checked={midiController.singleStaffLock}
+                      onChange={(e) => midiController.setSingleStaffLock(e.target.checked)}
+                      className="rounded border-stone-300 accent-violet-600"
+                    />
+                    <span>Lock recording to selected staff (disable C4 auto-split)</span>
+                  </label>
+                </div>
               )}
 
               <div className="grid grid-cols-2 gap-1.5 items-end">

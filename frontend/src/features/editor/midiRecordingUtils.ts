@@ -1,4 +1,5 @@
 import type { ScoreNote } from "@/types/api";
+import { quantizeMusicalNotes } from "@/features/editor/intelligentQuantizer";
 
 export type SnapGridMode = "1/16" | "1/8" | "off";
 
@@ -48,6 +49,9 @@ export interface RecordedRawNote {
 export interface RecordedScoreNote extends ScoreNote {
   raw_onset_sec?: number | null;
   raw_offset_sec?: number | null;
+  quantized_onset_beat?: number | null;
+  quantized_duration_beats?: number | null;
+  staff_number?: number | null;
 }
 
 export function buildQuantizedRecordedNotes(
@@ -56,27 +60,74 @@ export function buildQuantizedRecordedNotes(
     tempoBpm: number;
     snapMode: SnapGridMode;
     targetTrackIndex: number;
+    timeSignature?: string;
+    clefMode?: "grand" | "treble" | "bass";
+    singleStaffLock?: boolean;
+    lockedStaff?: 1 | 2;
+    splitPointMidi?: number;
+    allowTriplets?: boolean;
   },
 ): RecordedScoreNote[] {
-  const gridStep = getGridStepSec(options.tempoBpm, options.snapMode);
-  const minDur = gridStep > 0 ? Math.max(0.06, Number((gridStep * 0.5).toFixed(3))) : 0.08;
+  if (rawNotes.length === 0) return [];
 
-  return rawNotes.map((raw, idx) => {
-    const onset = quantizeSeconds(raw.onsetSec, gridStep);
-    const rawDur = Math.max(0.05, raw.offsetSec - raw.onsetSec);
-    const snappedEnd = gridStep > 0 ? quantizeSeconds(onset + rawDur, gridStep) : Number((onset + rawDur).toFixed(3));
-    const offset = Math.max(Number((onset + minDur).toFixed(3)), snappedEnd);
-    return {
-      id: `midi_${Date.now().toString(36)}_${idx}_${Math.random().toString(36).slice(2, 6)}`,
-      pitch_midi: Math.max(0, Math.min(127, raw.pitchMidi)),
-      onset_sec: onset,
-      offset_sec: offset,
-      velocity: Math.max(1, Math.min(127, raw.velocity || 85)),
-      track_index: options.targetTrackIndex,
-      raw_onset_sec: Number(raw.onsetSec.toFixed(4)),
-      raw_offset_sec: Number(raw.offsetSec.toFixed(4)),
-    };
-  });
+  const splitPoint = options.splitPointMidi ?? 60;
+  const resolveStaff = (pitchMidi: number): number => {
+    if (options.singleStaffLock) return options.lockedStaff ?? 1;
+    if (options.clefMode === "grand") return pitchMidi >= splitPoint ? 1 : 2;
+    return options.lockedStaff ?? 1;
+  };
+
+  if (options.snapMode === "off") {
+    return rawNotes.map((raw, idx) => {
+      const onset = quantizeSeconds(raw.onsetSec, 0);
+      const rawDur = Math.max(0.08, raw.offsetSec - raw.onsetSec);
+      const offset = Number((onset + rawDur).toFixed(3));
+      const staff = resolveStaff(raw.pitchMidi);
+      return {
+        id: `midi_${Date.now().toString(36)}_${idx}_${Math.random().toString(36).slice(2, 6)}`,
+        pitch_midi: Math.max(0, Math.min(127, raw.pitchMidi)),
+        onset_sec: onset,
+        offset_sec: offset,
+        velocity: Math.max(1, Math.min(127, raw.velocity || 85)),
+        track_index: options.targetTrackIndex,
+        raw_onset_sec: Number(raw.onsetSec.toFixed(4)),
+        raw_offset_sec: Number(raw.offsetSec.toFixed(4)),
+        staff_number: staff,
+      };
+    });
+  }
+
+  const quantized = quantizeMusicalNotes(
+    rawNotes.map((r) => ({
+      pitchMidi: r.pitchMidi,
+      onsetSec: r.onsetSec,
+      offsetSec: r.offsetSec,
+      velocity: r.velocity,
+      staff: resolveStaff(r.pitchMidi),
+      voice: resolveStaff(r.pitchMidi) === 2 ? "2" : "1",
+      trackIndex: options.targetTrackIndex,
+    })),
+    {
+      tempoBpm: options.tempoBpm,
+      timeSignature: options.timeSignature ?? "4/4",
+      allowTriplets: Boolean(options.allowTriplets),
+      gridStepBeats: options.snapMode === "1/8" ? 0.5 : 0.25,
+    },
+  );
+
+  return quantized.map((q, idx) => ({
+    id: `midi_${Date.now().toString(36)}_${idx}_${Math.random().toString(36).slice(2, 6)}`,
+    pitch_midi: q.pitchMidi,
+    onset_sec: Number(q.onsetSec.toFixed(3)),
+    offset_sec: Number(q.offsetSec.toFixed(3)),
+    velocity: q.velocity,
+    track_index: options.targetTrackIndex,
+    raw_onset_sec: q.rawOnsetSec,
+    raw_offset_sec: q.rawOffsetSec,
+    quantized_onset_beat: q.onsetBeat,
+    quantized_duration_beats: q.durationBeats,
+    staff_number: q.staff,
+  }));
 }
 
 export function mergeOrReplaceRecordedNotes(

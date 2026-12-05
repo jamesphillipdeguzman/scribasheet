@@ -1,0 +1,90 @@
+{
+  "fixtures": [
+    {
+      "name": "early_late_jitter_quarter_notes_120bpm",
+      "tempo_bpm": 120,
+      "time_signature": "4/4",
+      "allow_triplets": false,
+      "notes": [
+        { "pitch_midi": 60, "onset_sec": 0.000, "offset_sec": 0.480, "velocity": 30, "staff": 1, "voice": "1" },
+        { "pitch_midi": 62, "onset_sec": 0.455, "offset_sec": 0.940, "velocity": 60, "staff": 1, "voice": "1" },
+        { "pitch_midi": 64, "onset_sec": 1.060, "offset_sec": 1.530, "velocity": 90, "staff": 1, "voice": "1" },
+        { "pitch_midi": 65, "onset_sec": 1.595, "offset_sec": 2.040, "velocity": 127, "staff": 1, "voice": "1" }
+      ],
+      "expected": [
+        { "pitch_midi": 60, "onset_beat": 0.0, "duration_beats": 1.0, "measure_index": 0, "beat_in_measure": 0.0, "ties": 1 },
+        { "pitch_midi": 62, "onset_beat": 1.0, "duration_beats": 1.0, "measure_index": 0, "beat_in_measure": 1.0, "ties": 1 },
+        { "pitch_midi": 64, "onset_beat": 2.0, "duration_beats": 1.0, "measure_index": 0, "beat_in_measure": 2.0, "ties": 1 },
+        { "pitch_midi": 65, "onset_beat": 3.0, "duration_beats": 1.0, "measure_index": 0, "beat_in_measure": 3.0, "ties": 1 }
+      ]
+    },
+    {
+      "name": "intentional_syncopation_and_dotted_rhythm_120bpm",
+      "tempo_bpm": 120,
+      "time_signature": "4/4",
+      "allow_triplets": false,
+      "notes": [
+        { "pitch_midi": 67, "onset_sec": 0.000, "offset_sec": 0.740, "velocity": 88, "staff": 1, "voice": "1" },
+        { "pitch_midi": 69, "onset_sec": 0.750, "offset_sec": 1.000, "velocity": 88, "staff": 1, "voice": "1" },
+        { "pitch_midi": 71, "onset_sec": 1.250, "offset_sec": 1.750, "velocity": 88, "staff": 1, "voice": "1" },
+        { "pitch_midi": 72, "onset_sec": 1.750, "offset_sec": 2.000, "velocity": 88, "staff": 1, "voice": "1" }
+      ],
+      "expected": [
+        { "pitch_midi": 67, "onset_beat": 0.0, "duration_beats": 1.5, "measure_index": 0, "beat_in_measure": 0.0, "ties": 1 },
+        { "pitch_midi": 69, "onset_beat": 1.5, "duration_beats": 0.5, "measure_index": 0, "beat_in_measure": 1.5, "ties": 1 },
+        { "pitch_midi": 71, "onset_beat": 2.5, "duration_beats": 1.0, "measure_index": 0, "beat_in_measure": 2.5, "ties": 1 },
+        { "pitch_midi": 72, "onset_beat": 3.5, "duration_beats": 0.5, "measure_index": 0, "beat_in_measure": 3.5, "ties": 1 }
+      ]
+    },
+    {
+      "name": "barline_tie_split_3_4_and_legato_healing",
+      "tempo_bpm": 120,
+      "time_signature": "3/4",
+      "allow_triplets": false,
+      "notes": [
+        { "pitch_midi": 60, "onset_sec": 0.000, "offset_sec": 0.430, "velocity": 80, "staff": 1, "voice": "1" },
+        { "pitch_midi": 62, "onset_sec": 0.500, "offset_sec": 1.000, "velocity": 80, "staff": 1, "voice": "1" },
+        { "pitch_midi": 64, "onset_sec": 1.000, "offset_sec": 2.000, "velocity": 80, "staff": 1, "voice": "1" }
+      ],
+      "expected": [
+        { "pitch_midi": 60, "onset_beat": 0.0, "duration_beats": 1.0, "measure_index": 0, "beat_in_measure": 0.0, "ties": 1 },
+        { "pitch_midi": 62, "onset_beat": 1.0, "duration_beats": 1.0, "measure_index": 0, "beat_in_measure": 1.0, "ties": 1 },
+        { "pitch_midi": 64, "onset_beat": 2.0, "duration_beats": 2.0, "measure_index": 0, "beat_in_measure": 2.0, "ties": 2 }
+      ]
+    },
+    {
+      "name": "compound_6_8_meter_100bpm",
+      "tempo_bpm": 100,
+      "time_signature": "6/8",
+      "allow_triplets": false,
+      "notes": [
+        { "pitch_midi": 60, "onset_sec": 0.000, "offset_sec": 0.880, "velocity": 85, "staff": 1, "voice": "1" },
+        { "pitch_midi": 64, "onset_sec": 0.910, "offset_sec": 1.200, "velocity": 85, "staff": 1, "voice": "1" },
+        { "pitch_midi": 67, "onset_sec": 1.200, "offset_sec": 1.500, "velocity": 85, "staff": 1, "voice": "1" },
+        { "pitch_midi": 72, "onset_sec": 1.500, "offset_sec": 1.800, "velocity": 85, "staff": 1, "voice": "1" }
+      ],
+      "expected": [
+        { "pitch_midi": 60, "onset_beat": 0.0, "duration_beats": 1.5, "measure_index": 0, "beat_in_measure": 0.0, "ties": 1 },
+        { "pitch_midi": 64, "onset_beat": 1.5, "duration_beats": 0.5, "measure_index": 0, "beat_in_measure": 1.5, "ties": 1 },
+        { "pitch_midi": 67, "onset_beat": 2.0, "duration_beats": 0.5, "measure_index": 0, "beat_in_measure": 2.0, "ties": 1 },
+        { "pitch_midi": 72, "onset_beat": 2.5, "duration_beats": 0.5, "measure_index": 0, "beat_in_measure": 2.5, "ties": 1 }
+      ]
+    },
+    {
+      "name": "triplets_opt_in_120bpm",
+      "tempo_bpm": 120,
+      "time_signature": "4/4",
+      "allow_triplets": true,
+      "notes": [
+        { "pitch_midi": 60, "onset_sec": 0.000, "offset_sec": 0.166, "velocity": 84, "staff": 1, "voice": "1" },
+        { "pitch_midi": 62, "onset_sec": 0.167, "offset_sec": 0.333, "velocity": 84, "staff": 1, "voice": "1" },
+        { "pitch_midi": 64, "onset_sec": 0.334, "offset_sec": 0.500, "velocity": 84, "staff": 1, "voice": "1" }
+      ],
+      "expected": [
+        { "pitch_midi": 60, "onset_beat": 0.0, "duration_beats": 0.333333, "measure_index": 0, "beat_in_measure": 0.0, "ties": 1 },
+        { "pitch_midi": 62, "onset_beat": 0.333333, "duration_beats": 0.333333, "measure_index": 0, "beat_in_measure": 0.333333, "ties": 1 },
+        { "pitch_midi": 64, "onset_beat": 0.666667, "duration_beats": 0.333333, "measure_index": 0, "beat_in_measure": 0.666667, "ties": 1 }
+      ]
+    }
+  ]
+}

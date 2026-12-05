@@ -334,6 +334,7 @@ export const SheetMusicViewer = memo(function SheetMusicViewer({
   workspaceConfig,
 }: SheetMusicViewerProps) {
   const [metronomePopoverOpen, setMetronomePopoverOpen] = useState(false);
+  const [liveRecordingPreviewXml, setLiveRecordingPreviewXml] = useState<string | null>(null);
   const metronomeButtonRef = useRef<HTMLButtonElement | null>(null);
   const [localMetronomeSettings, setLocalMetronomeSettings] = useState<MetronomeSettings>(() =>
     loadMetronomeSettings(),
@@ -2841,7 +2842,11 @@ export const SheetMusicViewer = memo(function SheetMusicViewer({
     metronomeSettings: effectiveMetronomeSettings,
     onMetronomeSettingsChange: effectiveOnMetronomeSettingsChange,
     onTempoChange: (nextBpm: number) => handleApplyTempo(nextBpm),
-    onCommitXml: (nextXml, nextTarget) => applyXmlEdit(nextXml, nextTarget),
+    onCommitXml: (nextXml, nextTarget) => {
+      setLiveRecordingPreviewXml(null);
+      applyXmlEdit(nextXml, nextTarget);
+    },
+    onPreviewRecordingXml: (previewXml) => setLiveRecordingPreviewXml(previewXml),
   });
 
   const handleCopySelectedMeasure = useCallback(() => {
@@ -4848,7 +4853,7 @@ export const SheetMusicViewer = memo(function SheetMusicViewer({
     }
   };
 
-  const activeXml = authoritativeXml ?? resolvedXml ?? musicxml ?? "";
+  const activeXml = liveRecordingPreviewXml ?? authoritativeXml ?? resolvedXml ?? musicxml ?? "";
   const effectiveNoteCount =
     notes.length > 0 ? notes.length : activeXml.includes("<pitch>") ? 1 : 0;
   const effectiveMeasureNums = activeXml ? getMusicXmlMeasureNumbers(activeXml) : [];

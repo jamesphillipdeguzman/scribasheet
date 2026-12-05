@@ -26,6 +26,10 @@ from app.notation.analyzer import (
     get_instrument_program_and_clef,
     quantize_seconds,
 )
+from app.notation.intelligent_quantizer import (
+    RawQuantizerNoteInput,
+    quantize_musical_notes,
+)
 from app.notation.timing_map import TimingMap
 from app.schemas.score import ScoreData, ScoreNote, ScoreTrack
 from app.transcription.base import DetectedNote
@@ -81,60 +85,95 @@ def build_score_data(
             return []
         ordered = sorted(raw_notes, key=lambda n: (n.onset_sec, n.pitch_midi))
 
-        # Cluster near-simultaneous chord strikes (<= 35ms) so chord tones snap to a
-        # unified rhythmic onset slot instead of splitting across adjacent grid positions.
-        cluster_anchor_onset: dict[int, float] = {}
-        if quantization != "none":
-            idx = 0
-            while idx < len(ordered):
-                end = idx + 1
-                anchor_t = float(ordered[idx].onset_sec)
-                while end < len(ordered) and float(ordered[end].onset_sec) - anchor_t <= 0.035:
-                    end += 1
-                if end - idx > 1:
-                    # Velocity-weighted mean onset aligns slightly flam'd chord attacks cleanly
-                    weights = [max(1.0, float(ordered[k].velocity)) for k in range(idx, end)]
-                    shared_onset = sum(float(ordered[k].onset_sec) * w for k, w in zip(range(idx, end), weights, strict=True)) / sum(weights)
-                    for k in range(idx, end):
-                        cluster_anchor_onset[k] = shared_onset
-                idx = end
+        if quantization == "none":
+            quantized: list[ScoreNote] = []
+            for n in ordered:
+                onset = quantize_seconds(float(n.onset_sec), effective_bpm, quantization)
+                offset = quantize_seconds(float(n.offset_sec), effective_bpm, quantization)
+                if offset <= onset:
+                    offset = round(onset + min_dur, 4)
+                str_num, fret_num = assign_guitar_tab(n.pitch_midi) if is_guitar else (None, None)
+                raw_onset = round(max(0.0, float(n.onset_sec)), 4)
+                raw_offset = round(max(raw_onset + 0.01, float(n.offset_sec)), 4)
+                quantized.append(
+                    ScoreNote(
+                        id=uuid.uuid4().hex[:12],
+                        pitch_midi=n.pitch_midi,
+                        onset_sec=onset,
+                        offset_sec=offset,
+                        raw_onset_sec=raw_onset,
+                        raw_offset_sec=raw_offset,
+                        velocity=n.velocity,
+                        confidence=n.confidence,
+                        track_index=0,
+                        string_num=str_num,
+                        fret_num=fret_num,
+                    )
+                )
+            quantized.sort(key=lambda x: (x.onset_sec, x.pitch_midi))
+            return quantized
 
-        quantized: list[ScoreNote] = []
-        for idx, n in enumerate(ordered):
-            eff_onset_sec = cluster_anchor_onset.get(idx, float(n.onset_sec))
-            if timing_map is not None and quantization != "none":
-                raw_onset_ql = max(0.0, timing_map.seconds_to_ql(eff_onset_sec))
-                raw_offset_ql = max(raw_onset_ql + grid_ql, timing_map.seconds_to_ql(n.offset_sec))
-                q_onset_ql = max(0.0, round(raw_onset_ql / grid_ql) * grid_ql)
-                raw_dur_ql = max(grid_ql, raw_offset_ql - raw_onset_ql)
-                q_dur_ql = max(grid_ql, round(raw_dur_ql / grid_ql) * grid_ql)
-                onset = round(q_onset_ql * sec_per_beat, 4)
-                offset = round((q_onset_ql + q_dur_ql) * sec_per_beat, 4)
+        allow_triplets = quantization in {"eighth_triplet", "triplet"}
+        iq_grid_step = 0.25 if allow_triplets else max(0.125, min(1.0, grid_ql))
+        iq_inputs: list[RawQuantizerNoteInput] = []
+        for n in ordered:
+            raw_on = max(0.0, float(n.onset_sec))
+            raw_off = max(raw_on + 0.04, float(n.offset_sec))
+            if timing_map is not None:
+                eff_on = max(0.0, timing_map.seconds_to_ql(raw_on) * sec_per_beat)
+                eff_off = max(eff_on + 0.04, timing_map.seconds_to_ql(raw_off) * sec_per_beat)
             else:
-                onset = quantize_seconds(eff_onset_sec, effective_bpm, quantization)
-                offset = quantize_seconds(n.offset_sec, effective_bpm, quantization)
-            if offset <= onset:
-                offset = round(onset + min_dur, 4)
-            str_num, fret_num = assign_guitar_tab(n.pitch_midi) if is_guitar else (None, None)
-            raw_onset = round(max(0.0, float(n.onset_sec)), 4)
-            raw_offset = round(max(raw_onset + 0.01, float(n.offset_sec)), 4)
-            quantized.append(
-                ScoreNote(
-                    id=uuid.uuid4().hex[:12],
+                eff_on = raw_on
+                eff_off = raw_off
+            iq_inputs.append(
+                RawQuantizerNoteInput(
                     pitch_midi=n.pitch_midi,
-                    onset_sec=onset,
-                    offset_sec=offset,
-                    raw_onset_sec=raw_onset,
-                    raw_offset_sec=raw_offset,
+                    onset_sec=eff_on,
+                    offset_sec=eff_off,
                     velocity=n.velocity,
                     confidence=n.confidence,
+                    staff=2 if (default_clef == "grand" and n.pitch_midi < 60) else 1,
+                    voice="2" if (default_clef == "grand" and n.pitch_midi < 60) else "1",
+                    track_index=0,
+                )
+            )
+
+        iq_out = quantize_musical_notes(
+            iq_inputs,
+            tempo_bpm=effective_bpm,
+            time_signature=time_signature,
+            allow_triplets=allow_triplets,
+            grid_step_beats=iq_grid_step,
+        )
+
+        # Pair each quantized output back to original raw_onset/raw_offset
+        quantized_out: list[ScoreNote] = []
+        for orig_n, qn in zip(ordered, iq_out, strict=True) if len(ordered) == len(iq_out) else zip(
+            sorted(ordered, key=lambda x: (x.onset_sec, x.pitch_midi)),
+            sorted(iq_out, key=lambda x: (x.raw_onset_sec, x.pitch_midi)),
+            strict=True,
+        ):
+            str_num, fret_num = assign_guitar_tab(qn.pitch_midi) if is_guitar else (None, None)
+            raw_onset = round(max(0.0, float(orig_n.onset_sec)), 4)
+            raw_offset = round(max(raw_onset + 0.01, float(orig_n.offset_sec)), 4)
+            offset_val = max(round(qn.onset_sec + min_dur, 4), qn.offset_sec)
+            quantized_out.append(
+                ScoreNote(
+                    id=uuid.uuid4().hex[:12],
+                    pitch_midi=qn.pitch_midi,
+                    onset_sec=qn.onset_sec,
+                    offset_sec=offset_val,
+                    raw_onset_sec=raw_onset,
+                    raw_offset_sec=raw_offset,
+                    velocity=qn.velocity,
+                    confidence=qn.confidence,
                     track_index=0,
                     string_num=str_num,
                     fret_num=fret_num,
                 )
             )
-        quantized.sort(key=lambda x: (x.onset_sec, x.pitch_midi))
-        return quantized
+        quantized_out.sort(key=lambda x: (x.onset_sec, x.pitch_midi))
+        return quantized_out
 
     score_notes = _quantize_notes(detected_notes)
     if monophonic and len(score_notes) > 1:

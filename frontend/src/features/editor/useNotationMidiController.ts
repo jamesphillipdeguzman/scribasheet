@@ -63,6 +63,18 @@ export interface UseNotationMidiControllerArgs {
   onMetronomeSettingsChange?: (next: MetronomeSettings) => void;
   onTempoChange?: (nextBpm: number) => void;
   onCommitXml: (nextXml: string, nextTarget?: XmlNoteTarget | null) => void;
+  onPreviewRecordingXml?: (previewXml: string | null) => void;
+}
+
+export interface LiveRecordingHudState {
+  active: boolean;
+  countingIn: boolean;
+  activePitches: number[];
+  recentNotes: Array<{ pitchMidi: number; velocity: number; label: string }>;
+  currentMeasure: number;
+  currentBeat: number;
+  elapsedSec: number;
+  capturedCount: number;
 }
 
 export function extractKeyFifthsFromXml(xml: string | null | undefined): number {
@@ -116,6 +128,7 @@ export function useNotationMidiController({
   onMetronomeSettingsChange,
   onTempoChange,
   onCommitXml,
+  onPreviewRecordingXml,
 }: UseNotationMidiControllerArgs) {
   const [monitorEnabled, setMonitorEnabled] = useState<boolean>(() => loadMidiMonitorPreference());
   const [autoSlursTies, setAutoSlursTies] = useState<boolean>(() => loadAutoSlursTiesPreference());
@@ -142,6 +155,17 @@ export function useNotationMidiController({
   const [countingIn, setCountingIn] = useState<boolean>(false);
   const [snapMode, setSnapMode] = useState<SnapGridMode>("1/16");
   const [targetStaff, setTargetStaff] = useState<1 | 2>(1);
+  const [singleStaffLock, setSingleStaffLock] = useState<boolean>(false);
+  const [recordingHud, setRecordingHud] = useState<LiveRecordingHudState>({
+    active: false,
+    countingIn: false,
+    activePitches: [],
+    recentNotes: [],
+    currentMeasure: 1,
+    currentBeat: 1,
+    elapsedSec: 0,
+    capturedCount: 0,
+  });
   const [midiStatusNote, setMidiStatusNote] = useState<string | null>(null);
   const [bpmDraft, setBpmDraft] = useState<string>(() => String(clampTempoBpm(tempoBpm)));
 
@@ -240,6 +264,17 @@ export function useNotationMidiController({
   const recStartPerfRef = useRef<number>(0);
   const recOpenNotesRef = useRef<Map<number, { onsetSec: number; velocity: number }>>(new Map());
   const recCapturedRef = useRef<RecordedRawNote[]>([]);
+  const preRecordingXmlRef = useRef<string | null>(null);
+  const recordingEpochRef = useRef<number>(0);
+  const liveEngraveTimerRef = useRef<number | null>(null);
+  const hudTickerRef = useRef<number | null>(null);
+  const recRecentNotesRef = useRef<Array<{ pitchMidi: number; velocity: number; label: string }>>([]);
+  const onPreviewRecordingXmlRef = useRef(onPreviewRecordingXml);
+  onPreviewRecordingXmlRef.current = onPreviewRecordingXml;
+  const singleStaffLockRef = useRef(singleStaffLock);
+  singleStaffLockRef.current = singleStaffLock;
+  const timeSignatureRef = useRef(timeSignature);
+  timeSignatureRef.current = timeSignature;
 
   const micSessionTokenRef = useRef(0);
   const micResourcesRef = useRef<{
@@ -310,8 +345,96 @@ export function useNotationMidiController({
     }
   }, [activeDuration, activeDotted, activeVoice, clefMode, onCommitXml, restInputMode, targetStaff]);
 
+  const computeRecordingBarBeat = useCallback((elapsedSec: number) => {
+    const safeBpm = clampTempoBpm(tempoBpmRef.current, 120);
+    const [bStr, btStr] = (timeSignatureRef.current || "4/4").split("/", 2);
+    const beats = Math.max(1, Math.min(16, Number.parseInt(bStr || "4", 10) || 4));
+    const beatType = Math.max(1, Math.min(16, Number.parseInt(btStr || "4", 10) || 4));
+    const totalQuarters = Math.max(0, (elapsedSec * safeBpm) / 60);
+    const barQuarters = beats * (4 / beatType);
+    const measureIdx = Math.floor(totalQuarters / Math.max(0.25, barQuarters));
+    const beatInBarQuarters = totalQuarters - measureIdx * barQuarters;
+    const beatUnitQuarters = 4 / beatType;
+    const beatNum = Math.min(beats, Math.floor(beatInBarQuarters / beatUnitQuarters) + 1);
+    return {
+      currentMeasure: measureIdx + 1,
+      currentBeat: Math.max(1, beatNum),
+    };
+  }, []);
+
+  const syncRecordingHud = useCallback(
+    (active: boolean, isCountIn: boolean) => {
+      const elapsedSec = active && !isCountIn
+        ? Math.max(0, (performance.now() - recStartPerfRef.current) / 1000)
+        : 0;
+      const { currentMeasure, currentBeat } = computeRecordingBarBeat(elapsedSec);
+      setRecordingHud({
+        active,
+        countingIn: isCountIn,
+        activePitches: Array.from(recOpenNotesRef.current.keys()),
+        recentNotes: [...recRecentNotesRef.current],
+        currentMeasure,
+        currentBeat,
+        elapsedSec,
+        capturedCount: recCapturedRef.current.length,
+      });
+    },
+    [computeRecordingBarBeat],
+  );
+
+  const flushLiveEngravingPreview = useCallback(
+    (epoch: number) => {
+      if (epoch !== recordingEpochRef.current) return;
+      const baseXml = preRecordingXmlRef.current;
+      if (!baseXml || recCapturedRef.current.length === 0) return;
+      const quantized = buildQuantizedRecordedNotes(recCapturedRef.current, {
+        tempoBpm: tempoBpmRef.current,
+        snapMode: snapModeRef.current,
+        targetTrackIndex: 0,
+        timeSignature: timeSignatureRef.current,
+        clefMode: clefModeRef.current,
+        singleStaffLock: singleStaffLockRef.current,
+        lockedStaff: targetStaffRef.current,
+      });
+      if (epoch !== recordingEpochRef.current) return;
+      const effectiveClefMode: PlaygroundClefMode =
+        micActiveRef.current || recordingUsedMicRef.current ? "treble" : clefModeRef.current;
+      const nextXml = mergeLiveMidiRecordingIntoXml(baseXml, quantized, {
+        tempoBpm: tempoBpmRef.current,
+        timeSignature: timeSignatureRef.current,
+        snapMode: snapModeRef.current,
+        clefMode: effectiveClefMode,
+        singleStaffLock: singleStaffLockRef.current,
+        lockedStaff: targetStaffRef.current,
+        autoSlursTies: autoSlursTiesRef.current,
+      });
+      if (nextXml && epoch === recordingEpochRef.current) {
+        onPreviewRecordingXmlRef.current?.(nextXml);
+      }
+    },
+    [],
+  );
+
+  const scheduleLiveEngravingPreview = useCallback(() => {
+    const epoch = recordingEpochRef.current;
+    if (liveEngraveTimerRef.current !== null) return;
+    liveEngraveTimerRef.current = window.setTimeout(() => {
+      liveEngraveTimerRef.current = null;
+      flushLiveEngravingPreview(epoch);
+    }, 90);
+  }, [flushLiveEngravingPreview]);
+
   const stopRecordingInternal = useCallback(
     (commit: boolean) => {
+      recordingEpochRef.current += 1;
+      if (liveEngraveTimerRef.current !== null) {
+        window.clearTimeout(liveEngraveTimerRef.current);
+        liveEngraveTimerRef.current = null;
+      }
+      if (hudTickerRef.current !== null) {
+        window.clearInterval(hudTickerRef.current);
+        hudTickerRef.current = null;
+      }
       metronomeEngine.stop();
       setCountingIn(false);
       setIsRecording(false);
@@ -328,20 +451,30 @@ export function useNotationMidiController({
         });
       }
       recOpenNotesRef.current.clear();
+      onPreviewRecordingXmlRef.current?.(null);
 
-      if (commit && recCapturedRef.current.length > 0 && activeXmlRef.current) {
+      const baseXml = preRecordingXmlRef.current ?? activeXmlRef.current;
+      preRecordingXmlRef.current = null;
+
+      if (commit && recCapturedRef.current.length > 0 && baseXml) {
         const quantized = buildQuantizedRecordedNotes(recCapturedRef.current, {
           tempoBpm,
           snapMode,
           targetTrackIndex: 0,
+          timeSignature,
+          clefMode,
+          singleStaffLock: singleStaffLockRef.current,
+          lockedStaff: targetStaffRef.current,
         });
         const effectiveClefMode: PlaygroundClefMode =
           micActiveRef.current || recordingUsedMicRef.current ? "treble" : clefMode;
-        const nextXml = mergeLiveMidiRecordingIntoXml(activeXmlRef.current, quantized, {
+        const nextXml = mergeLiveMidiRecordingIntoXml(baseXml, quantized, {
           tempoBpm,
           timeSignature,
           snapMode,
           clefMode: effectiveClefMode,
+          singleStaffLock: singleStaffLockRef.current,
+          lockedStaff: targetStaffRef.current,
           autoSlursTies: autoSlursTiesRef.current,
         });
         if (nextXml) {
@@ -351,6 +484,17 @@ export function useNotationMidiController({
       }
       recordingUsedMicRef.current = false;
       recCapturedRef.current = [];
+      recRecentNotesRef.current = [];
+      setRecordingHud({
+        active: false,
+        countingIn: false,
+        activePitches: [],
+        recentNotes: [],
+        currentMeasure: 1,
+        currentBeat: 1,
+        elapsedSec: 0,
+        capturedCount: 0,
+      });
     },
     [clefMode, onCommitXml, snapMode, tempoBpm, timeSignature],
   );
@@ -374,6 +518,12 @@ export function useNotationMidiController({
           });
         }
         recOpenNotesRef.current.set(pitchMidi, { onsetSec, velocity });
+        const label = spellMidiPitch(pitchMidi, extractKeyFifthsFromXml(activeXmlRef.current)).label;
+        recRecentNotesRef.current = [
+          ...recRecentNotesRef.current.slice(-7),
+          { pitchMidi, velocity, label },
+        ];
+        syncRecordingHud(true, false);
         return;
       }
 
@@ -423,6 +573,8 @@ export function useNotationMidiController({
           onsetSec: open.onsetSec,
           offsetSec,
         });
+        syncRecordingHud(true, false);
+        scheduleLiveEngravingPreview();
         return;
       }
 
@@ -758,6 +910,8 @@ export function useNotationMidiController({
     return () => {
       if (stepTimerRef.current !== null) window.clearTimeout(stepTimerRef.current);
       if (micAcceptedTimerRef.current !== null) window.clearTimeout(micAcceptedTimerRef.current);
+      if (liveEngraveTimerRef.current !== null) window.clearTimeout(liveEngraveTimerRef.current);
+      if (hudTickerRef.current !== null) window.clearInterval(hudTickerRef.current);
       autoDurationTrackerRef.current.reset();
       stopMicInput(false);
       midiSynth.stopAllSustainedNotes?.();
@@ -767,12 +921,20 @@ export function useNotationMidiController({
 
   const startLiveRecording = useCallback(() => {
     setMidiStatusNote(null);
+    recordingEpochRef.current += 1;
+    preRecordingXmlRef.current = activeXmlRef.current;
     recOpenNotesRef.current.clear();
     recCapturedRef.current = [];
+    recRecentNotesRef.current = [];
     const beginCapture = () => {
       setCountingIn(false);
       setIsRecording(true);
       recStartPerfRef.current = performance.now();
+      syncRecordingHud(true, false);
+      if (hudTickerRef.current !== null) window.clearInterval(hudTickerRef.current);
+      hudTickerRef.current = window.setInterval(() => {
+        syncRecordingHud(true, false);
+      }, 200);
       if (metronomeSettings?.enabled) {
         metronomeEngine.startStandalone({
           bpm: tempoBpm,
@@ -785,6 +947,7 @@ export function useNotationMidiController({
     if (countInEnabled && metronomeSettings) {
       setCountingIn(true);
       setIsRecording(true);
+      syncRecordingHud(true, true);
       const structure = extractScoreStructure(activeXmlRef.current, timeSignature);
       metronomeEngine.startCountIn({
         bars: 1,
@@ -920,6 +1083,11 @@ export function useNotationMidiController({
     setSnapMode,
     targetStaff,
     setTargetStaff,
+    singleStaffLock,
+    setSingleStaffLock,
+    recordingHud,
+    handleNoteOn,
+    handleNoteOff,
     clefMode,
     midiStatusNote,
     bpmDraft,

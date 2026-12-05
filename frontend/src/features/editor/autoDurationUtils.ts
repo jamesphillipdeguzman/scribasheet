@@ -1,3 +1,4 @@
+import { normalizeCanonicalDuration } from "@/features/editor/intelligentQuantizer";
 import type { SnapGridMode } from "@/features/editor/midiRecordingUtils";
 import type { EditableNoteType } from "@/features/editor/musicXmlEditor";
 
@@ -44,47 +45,45 @@ export function detectAutoStepDuration(
   durationMs: number,
   bpm: number,
   snapMode: SnapGridMode = "1/16",
+  allowTriplets = false,
 ): DetectedStepDuration {
   const safeBpm = clampTempoBpm(bpm, 120);
   const beatMs = 60000 / safeBpm;
   const measuredBeats = Math.max(0, Number.isFinite(durationMs) ? durationMs : 0) / beatMs;
 
-  let durationType: EditableNoteType;
-  let dotted: boolean;
   let quantizedBeats: number;
-
   if (measuredBeats >= 3.5) {
-    durationType = "whole";
-    dotted = false;
     quantizedBeats = 4.0;
-  } else if (measuredBeats >= 2.5) {
+  } else {
+    quantizedBeats = normalizeCanonicalDuration(measuredBeats, allowTriplets).durationBeats;
+    if (snapMode === "1/8" && quantizedBeats < 0.5) {
+      quantizedBeats = 0.5;
+    }
+  }
+
+  let durationType: EditableNoteType = "quarter";
+  let dotted = false;
+  if (Math.abs(quantizedBeats - 4.0) < 1e-3) {
+    durationType = "whole";
+  } else if (Math.abs(quantizedBeats - 3.0) < 1e-3) {
     durationType = "half";
     dotted = true;
-    quantizedBeats = 3.0;
-  } else if (measuredBeats >= 1.75) {
+  } else if (Math.abs(quantizedBeats - 2.0) < 1e-3) {
     durationType = "half";
-    dotted = false;
-    quantizedBeats = 2.0;
-  } else if (measuredBeats >= 1.25) {
+  } else if (Math.abs(quantizedBeats - 1.5) < 1e-3) {
     durationType = "quarter";
     dotted = true;
-    quantizedBeats = 1.5;
-  } else if (measuredBeats >= 0.75) {
+  } else if (Math.abs(quantizedBeats - 1.0) < 1e-3) {
     durationType = "quarter";
-    dotted = false;
-    quantizedBeats = 1.0;
-  } else if (measuredBeats >= 0.375) {
+  } else if (Math.abs(quantizedBeats - 0.75) < 1e-3) {
     durationType = "eighth";
-    dotted = false;
-    quantizedBeats = 0.5;
-  } else if (snapMode === "1/8") {
+    dotted = true;
+  } else if (Math.abs(quantizedBeats - 0.5) < 1e-3) {
     durationType = "eighth";
-    dotted = false;
-    quantizedBeats = 0.5;
+  } else if (Math.abs(quantizedBeats - 1.0 / 3.0) < 1e-3) {
+    durationType = "eighth";
   } else {
     durationType = "16th";
-    dotted = false;
-    quantizedBeats = 0.25;
   }
 
   return {

@@ -4537,6 +4537,8 @@ export function mergeLiveMidiRecordingIntoXml(
     snapMode: SnapGridMode;
     clefMode?: PlaygroundClefMode;
     splitPointMidi?: number;
+    singleStaffLock?: boolean;
+    lockedStaff?: 1 | 2;
     autoSlursTies?: boolean;
     legatoOverlapThresholdSec?: number;
     legatoMaxOverlapSec?: number;
@@ -4580,11 +4582,23 @@ export function mergeLiveMidiRecordingIntoXml(
     clampedEndDiv: number;
     rawOnsetSec?: number;
     rawOffsetSec?: number;
+    staffNumber?: number;
   }
 
   const quantizedEvents: RecordedQuantizedEvent[] = recordedNotes.map((n, idx) => {
-    const rawStart = Math.max(0, Math.round((n.onset_sec * divPerSec) / stepDivs) * stepDivs);
-    const rawEnd = Math.max(rawStart + stepDivs, Math.round((n.offset_sec * divPerSec) / stepDivs) * stepDivs);
+    const rawStart =
+      typeof n.quantized_onset_beat === "number" && Number.isFinite(n.quantized_onset_beat)
+        ? Math.max(0, Math.round(n.quantized_onset_beat * divisions))
+        : Math.max(0, Math.round((n.onset_sec * divPerSec) / stepDivs) * stepDivs);
+    const rawEnd =
+      typeof n.quantized_onset_beat === "number" &&
+      typeof n.quantized_duration_beats === "number" &&
+      Number.isFinite(n.quantized_duration_beats)
+        ? Math.max(
+            rawStart + Math.max(1, Math.round(divisions / 4)),
+            Math.round((n.quantized_onset_beat + n.quantized_duration_beats) * divisions),
+          )
+        : Math.max(rawStart + stepDivs, Math.round((n.offset_sec * divPerSec) / stepDivs) * stepDivs);
     return {
       attackId: idx,
       pitchMidi: n.pitch_midi,
@@ -4593,6 +4607,7 @@ export function mergeLiveMidiRecordingIntoXml(
       clampedEndDiv: Math.round(rawEnd),
       rawOnsetSec: typeof n.raw_onset_sec === "number" ? n.raw_onset_sec : undefined,
       rawOffsetSec: typeof n.raw_offset_sec === "number" ? n.raw_offset_sec : undefined,
+      staffNumber: typeof n.staff_number === "number" ? n.staff_number : undefined,
     };
   });
 
@@ -4737,11 +4752,14 @@ export function mergeLiveMidiRecordingIntoXml(
     }
   };
 
-  if (hasTwoStaves) {
-    const rhEvents = quantizedEvents.filter((e) => e.pitchMidi >= splitMidi);
-    const lhEvents = quantizedEvents.filter((e) => e.pitchMidi < splitMidi);
+  if (hasTwoStaves && !options.singleStaffLock) {
+    const rhEvents = quantizedEvents.filter((e) => (e.staffNumber ?? (e.pitchMidi >= splitMidi ? 1 : 2)) === 1);
+    const lhEvents = quantizedEvents.filter((e) => (e.staffNumber ?? (e.pitchMidi >= splitMidi ? 1 : 2)) === 2);
     staffLaneGroupsMap.set("1:1", prepareStaffLaneGroups(rhEvents));
     staffLaneGroupsMap.set("2:2", prepareStaffLaneGroups(lhEvents));
+  } else if (hasTwoStaves && options.singleStaffLock) {
+    const locked = options.lockedStaff === 2 ? 2 : 1;
+    staffLaneGroupsMap.set(locked === 2 ? "2:2" : "1:1", prepareStaffLaneGroups(quantizedEvents));
   } else {
     staffLaneGroupsMap.set("1:1", prepareStaffLaneGroups(quantizedEvents));
   }
