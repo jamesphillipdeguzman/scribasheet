@@ -334,7 +334,7 @@ export function quantizeMusicalNotes(
 
     const phaseResidual = rawBeat - phaseOffsetBeats - snappedOnsetBeat;
     if (Math.abs(phaseResidual) <= 0.22) {
-      phaseOffsetBeats = clamp(phaseOffsetBeats + 0.18 * phaseResidual, -0.35, 0.35);
+      phaseOffsetBeats = clamp(phaseOffsetBeats + 0.18 * phaseResidual, -0.25, 0.25);
     }
 
     for (const item of group) {

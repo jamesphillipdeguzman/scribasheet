@@ -493,8 +493,9 @@ export function useNotationMidiController({
       preRecordingXmlRef.current = null;
 
       if (commit && recCapturedRef.current.length > 0 && baseXml) {
+        const fixedTempoBpm = tempoBpmRef.current;
         const quantized = buildQuantizedRecordedNotes(recCapturedRef.current, {
-          tempoBpm,
+          tempoBpm: fixedTempoBpm,
           snapMode,
           targetTrackIndex: 0,
           timeSignature,
@@ -506,7 +507,7 @@ export function useNotationMidiController({
         const effectiveClefMode: PlaygroundClefMode =
           micActiveRef.current || recordingUsedMicRef.current ? "treble" : clefMode;
         const nextXml = mergeLiveMidiRecordingIntoXml(baseXml, quantized, {
-          tempoBpm,
+          tempoBpm: fixedTempoBpm,
           timeSignature,
           snapMode,
           clefMode: effectiveClefMode,

@@ -325,7 +325,7 @@ def quantize_musical_notes(
 
         phase_residual = raw_beat - phase_offset_beats - snapped_onset_beat
         if abs(phase_residual) <= 0.22:
-            phase_offset_beats = _clamp(phase_offset_beats + 0.18 * phase_residual, -0.35, 0.35)
+            phase_offset_beats = _clamp(phase_offset_beats + 0.18 * phase_residual, -0.25, 0.25)
 
         for item in group:
             prev_group_end_sec = max(prev_group_end_sec, item.offset_sec)

@@ -3500,6 +3500,28 @@ export const SheetMusicViewer = memo(function SheetMusicViewer({
         setZoom((z) => Math.max(0.5, Number((z - 0.1).toFixed(1))));
         return;
       }
+      if (
+        (e.ctrlKey || e.metaKey) &&
+        !e.altKey &&
+        !e.shiftKey &&
+        (e.key === "Delete" || e.key === "Backspace") &&
+        currentXml &&
+        onMusicXmlChange
+      ) {
+        const targetList =
+          selectedMeasuresRef.current.length > 0
+            ? selectedMeasuresRef.current
+            : selectedTargetRef.current
+              ? [selectedTargetRef.current.measureNumber]
+              : selectedMeasureNumberRef.current !== null
+                ? [selectedMeasureNumberRef.current]
+                : [];
+        if (targetList.length > 0) {
+          e.preventDefault();
+          commitBatchMeasureRemove(targetList);
+          return;
+        }
+      }
       if (!editMode || !currentXml) return;
       if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && lower === "c") {
         const winSel = window.getSelection?.()?.toString();
@@ -4240,7 +4262,11 @@ export const SheetMusicViewer = memo(function SheetMusicViewer({
       const sweptSet = new Set<number>();
       for (const r of measureRectsRef.current) {
         if (rectsIntersect(box, r)) {
-          sweptSet.add(r.measureNumber);
+          if (r.spannedMeasureNumbers && r.spannedMeasureNumbers.length > 1) {
+            for (const m of r.spannedMeasureNumbers) sweptSet.add(m);
+          } else {
+            sweptSet.add(r.measureNumber);
+          }
         }
       }
       const endHit = findMeasureRectAtPoint(measureRectsRef.current, curX, curY);
@@ -4689,41 +4715,46 @@ export const SheetMusicViewer = memo(function SheetMusicViewer({
           setSelectedTarget(null);
           const currentXml = authoritativeXmlRef.current ?? resolvedXmlRef.current ?? musicxml ?? "";
           const orderedMeasures = currentXml ? getMusicXmlMeasureNumbers(currentXml) : [];
+          const hitSpanned =
+            hitMeasure.spannedMeasureNumbers && hitMeasure.spannedMeasureNumbers.length > 1
+              ? hitMeasure.spannedMeasureNumbers
+              : [hitMeasure.measureNumber];
           if (e.shiftKey) {
             const anchor =
               selectionAnchorMeasureRef.current ??
               selectedMeasureNumberRef.current ??
               selectedMeasuresRef.current[0] ??
-              hitMeasure.measureNumber;
+              hitSpanned[0];
+            const endTarget =
+              anchor <= hitSpanned[0] ? hitSpanned[hitSpanned.length - 1] : hitSpanned[0];
             const range =
               orderedMeasures.length > 0
-                ? computeContiguousMeasureRange(orderedMeasures, anchor, hitMeasure.measureNumber)
-                : [hitMeasure.measureNumber];
-            setMeasureSelection(range, anchor, hitMeasure.measureNumber);
+                ? computeContiguousMeasureRange(orderedMeasures, anchor, endTarget)
+                : hitSpanned;
+            setMeasureSelection(range, anchor, endTarget);
           } else if (e.ctrlKey || e.metaKey) {
-            const toggled =
-              orderedMeasures.length > 0
-                ? toggleMeasureInSelection(
-                  orderedMeasures,
-                  selectedMeasuresRef.current,
-                  hitMeasure.measureNumber,
-                )
-                : selectedMeasuresRef.current.includes(hitMeasure.measureNumber)
-                  ? selectedMeasuresRef.current.filter((m) => m !== hitMeasure.measureNumber)
-                  : [...selectedMeasuresRef.current, hitMeasure.measureNumber];
-            const stillIncluded = toggled.includes(hitMeasure.measureNumber);
+            let nextSelected = [...selectedMeasuresRef.current];
+            for (const m of hitSpanned) {
+              nextSelected =
+                orderedMeasures.length > 0
+                  ? toggleMeasureInSelection(orderedMeasures, nextSelected, m)
+                  : nextSelected.includes(m)
+                    ? nextSelected.filter((x) => x !== m)
+                    : [...nextSelected, m];
+            }
+            const stillIncluded = hitSpanned.some((m) => nextSelected.includes(m));
             const nextAnchor = stillIncluded
-              ? (selectionAnchorMeasureRef.current ?? hitMeasure.measureNumber)
-              : toggled[0] ?? null;
+              ? (selectionAnchorMeasureRef.current ?? hitSpanned[0])
+              : nextSelected[0] ?? null;
             const nextFocus = stillIncluded
-              ? hitMeasure.measureNumber
-              : toggled[toggled.length - 1] ?? null;
-            setMeasureSelection(toggled, nextAnchor, nextFocus);
+              ? hitSpanned[hitSpanned.length - 1]
+              : nextSelected[nextSelected.length - 1] ?? null;
+            setMeasureSelection(nextSelected, nextAnchor, nextFocus);
           } else {
             setMeasureSelection(
-              [hitMeasure.measureNumber],
-              hitMeasure.measureNumber,
-              hitMeasure.measureNumber,
+              hitSpanned,
+              hitSpanned[0],
+              hitSpanned[hitSpanned.length - 1],
             );
           }
         }

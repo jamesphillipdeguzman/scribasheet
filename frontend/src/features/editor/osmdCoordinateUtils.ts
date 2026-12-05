@@ -8,6 +8,7 @@ export interface MeasureBoundingRect {
   measureNumber: number;
   measureIndex: number;
   displayNumber?: string;
+  spannedMeasureNumbers?: number[];
   left: number;
   top: number;
   width: number;
@@ -553,6 +554,30 @@ export function computeOsmdMeasureRects(
       width: Math.max(12, b.maxX - b.minX),
       height: Math.max(24, b.maxY - b.minY),
     }));
+
+  // Annotate multi-measure rest blocks (where OSMD collapses consecutive empty bars into one visual box)
+  const lastXmlMeasureNum =
+    xmlMeasures.length > 0 ? xmlMeasures[xmlMeasures.length - 1].measureNumber : null;
+  for (let i = 0; i < measureRects.length; i++) {
+    const curNum = measureRects[i].measureNumber;
+    const nextNum =
+      i + 1 < measureRects.length
+        ? measureRects[i + 1].measureNumber
+        : lastXmlMeasureNum !== null && lastXmlMeasureNum > curNum
+          ? lastXmlMeasureNum + 1
+          : curNum + 1;
+    if (nextNum > curNum + 1) {
+      const spanned =
+        xmlMeasures.length > 0
+          ? xmlMeasures
+              .filter((m) => m.measureNumber >= curNum && m.measureNumber < nextNum)
+              .map((m) => m.measureNumber)
+          : Array.from({ length: nextNum - curNum }, (_, k) => curNum + k);
+      if (spanned.length > 1) {
+        measureRects[i].spannedMeasureNumbers = spanned;
+      }
+    }
+  }
 
   // Guarantee a measure overlay never extends downward into a lower system's top border.
   const sortedByTop = [...measureRects].sort((a, b) => a.top - b.top || a.left - b.left);
