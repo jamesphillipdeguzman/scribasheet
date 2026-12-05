@@ -3,6 +3,7 @@ import { fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   DEFAULT_METRONOME_SETTINGS,
+  getMetronomeBeatAccentRole,
   metronomeEngine,
   type MetronomeSettings,
 } from "@/features/editor/metronome";
@@ -291,5 +292,74 @@ describe("Floating Metronome, Tap Tempo & Italian Tempo Markings", () => {
     expect(m2.getElementsByTagName("direction").length).toBe(1);
     expect(m2.getElementsByTagName("words")[0]?.textContent).toBe("Vivace");
     expect(m2.getElementsByTagName("sound")[0]?.getAttribute("tempo")).toBe("140");
+  });
+
+  it("renders Time Signature selector in Metronome & Tempo popover, syncs MusicXML <time>, and updates metronome accent cycle", () => {
+    vi.useFakeTimers();
+    const startSpy = vi.spyOn(metronomeEngine, "startStandalone");
+    const updateSpy = vi.spyOn(metronomeEngine, "updateStandalone");
+
+    render(<ViewerTempoHarness />);
+
+    fireEvent.click(screen.getByTestId("notation-metronome-btn"));
+    const tsSelect = screen.getByTestId("metronome-time-signature-select") as HTMLSelectElement;
+    expect(tsSelect.value).toBe("4/4");
+
+    // Enable metronome first -> starts in 4/4
+    fireEvent.click(screen.getByTestId("metronome-power-switch"));
+    expect(startSpy).toHaveBeenCalledWith(
+      expect.objectContaining({ scoreTimeSignature: "4/4" }),
+    );
+
+    // Change Time Signature to 3/4 -> updates canonical MusicXML <time> & metronomeEngine
+    fireEvent.change(tsSelect, { target: { value: "3/4" } });
+    expect(tsSelect.value).toBe("3/4");
+    const xml34 = screen.getByTestId("harness-xml").textContent || "";
+    expect(xml34).toContain("<beats>3</beats>");
+    expect(xml34).toContain("<beat-type>4</beat-type>");
+    expect(updateSpy).toHaveBeenLastCalledWith(
+      expect.objectContaining({ scoreTimeSignature: "3/4" }),
+    );
+
+    // Verify 3/4 beat accent cycle (beat 1 accented, beats 2 & 3 unaccented)
+    expect(getMetronomeBeatAccentRole(1, 3, 4, true)).toEqual({
+      isDownbeat: true,
+      isCompoundSubdivision: false,
+    });
+    expect(getMetronomeBeatAccentRole(2, 3, 4, true)).toEqual({
+      isDownbeat: false,
+      isCompoundSubdivision: false,
+    });
+
+    // Change Time Signature to 6/8 -> updates MusicXML <time> and compound 3-beat grouping
+    fireEvent.change(tsSelect, { target: { value: "6/8" } });
+    expect(tsSelect.value).toBe("6/8");
+    expect(screen.getByText("Compound (3-beat)")).toBeTruthy();
+    const xml68 = screen.getByTestId("harness-xml").textContent || "";
+    expect(xml68).toContain("<beats>6</beats>");
+    expect(xml68).toContain("<beat-type>8</beat-type>");
+    expect(getMetronomeBeatAccentRole(1, 6, 8, true)).toEqual({
+      isDownbeat: true,
+      isCompoundSubdivision: false,
+    });
+    expect(getMetronomeBeatAccentRole(2, 6, 8, true)).toEqual({
+      isDownbeat: false,
+      isCompoundSubdivision: true,
+    });
+    expect(getMetronomeBeatAccentRole(4, 6, 8, true)).toEqual({
+      isDownbeat: false,
+      isCompoundSubdivision: false,
+    });
+
+    // Custom meter (e.g. 5/8)
+    fireEvent.change(tsSelect, { target: { value: "custom" } });
+    fireEvent.change(screen.getByTestId("metronome-custom-beats"), { target: { value: "5" } });
+    fireEvent.change(screen.getByTestId("metronome-custom-beattype"), { target: { value: "8" } });
+    fireEvent.click(screen.getByTestId("metronome-custom-ts-apply"));
+    const xml58 = screen.getByTestId("harness-xml").textContent || "";
+    expect(xml58).toContain("<beats>5</beats>");
+    expect(xml58).toContain("<beat-type>8</beat-type>");
+
+    vi.useRealTimers();
   });
 });

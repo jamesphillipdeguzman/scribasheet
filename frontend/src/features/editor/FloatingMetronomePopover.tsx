@@ -7,7 +7,7 @@ import {
   MIN_TEMPO_BPM,
   parseTempoInput,
 } from "@/features/editor/autoDurationUtils";
-import { type MetronomeSettings } from "@/features/editor/metronome";
+import { isCompoundMeter, parseTimeSignature, type MetronomeSettings } from "@/features/editor/metronome";
 import { ITALIAN_TEMPO_MARKINGS } from "@/features/editor/musicXmlEditor";
 
 export interface FloatingMetronomePopoverProps {
@@ -21,7 +21,11 @@ export interface FloatingMetronomePopoverProps {
   onChangeMetronomeSettings: (next: MetronomeSettings) => void;
   onToggleMetronome: () => void;
   timeSignature?: string;
+  onApplyTimeSignature?: (nextTimeSig: string) => void;
 }
+
+const POPOVER_TIME_SIGNATURE_PRESETS = ["4/4", "3/4", "2/4", "6/8", "9/8", "12/8", "5/4", "7/8"] as const;
+const CUSTOM_BEAT_TYPES = [2, 4, 8, 16] as const;
 
 const REQUIRED_TAPS_FOR_COMMIT = 4;
 
@@ -45,9 +49,11 @@ export function FloatingMetronomePopover({
   onChangeMetronomeSettings,
   onToggleMetronome,
   timeSignature = "4/4",
+  onApplyTimeSignature,
 }: FloatingMetronomePopoverProps) {
   const dialogId = useId();
   const selectId = useId();
+  const timeSigSelectId = useId();
   const volumeId = useId();
   const popoverRef = useRef<HTMLDivElement | null>(null);
   const tapTrackerRef = useRef(
@@ -59,6 +65,25 @@ export function FloatingMetronomePopover({
   const [bpmDraft, setBpmDraft] = useState<string>(() => String(clampedTempo));
   const [tapFeedback, setTapFeedback] = useState<string>("Tap 4 times or press T");
   const [tapPulse, setTapPulse] = useState<boolean>(false);
+
+  const parsedSig = parseTimeSignature(timeSignature);
+  const normalizedTimeSig = `${parsedSig.beatsPerBar}/${parsedSig.beatUnit}`;
+  const isPresetSig = (POPOVER_TIME_SIGNATURE_PRESETS as readonly string[]).includes(normalizedTimeSig);
+  const [customMeterOpen, setCustomMeterOpen] = useState<boolean>(() => !isPresetSig);
+  const [customBeatsDraft, setCustomBeatsDraft] = useState<string>(() => String(parsedSig.beatsPerBar));
+  const [customBeatType, setCustomBeatType] = useState<number>(() =>
+    (CUSTOM_BEAT_TYPES as readonly number[]).includes(parsedSig.beatUnit) ? parsedSig.beatUnit : 4,
+  );
+
+  useEffect(() => {
+    setCustomBeatsDraft(String(parsedSig.beatsPerBar));
+    setCustomBeatType(
+      (CUSTOM_BEAT_TYPES as readonly number[]).includes(parsedSig.beatUnit) ? parsedSig.beatUnit : 4,
+    );
+    if (!isPresetSig) {
+      setCustomMeterOpen(true);
+    }
+  }, [normalizedTimeSig, parsedSig.beatsPerBar, parsedSig.beatUnit, isPresetSig]);
 
   useEffect(() => {
     setBpmDraft(String(clampedTempo));
@@ -388,6 +413,92 @@ export function FloatingMetronomePopover({
             </option>
           ))}
         </select>
+      </div>
+
+      {/* Time Signature Selector */}
+      <div className="space-y-1.5 min-w-0">
+        <div className="flex items-center justify-between gap-2">
+          <label
+            htmlFor={timeSigSelectId}
+            className="block text-[11px] font-medium text-stone-600 dark:text-[#A1A1AA]"
+          >
+            Time Signature
+          </label>
+          {isCompoundMeter(parsedSig.beatsPerBar, parsedSig.beatUnit) && (
+            <span className="rounded bg-violet-100 px-1.5 py-0.5 text-[10px] font-medium text-violet-800 dark:bg-violet-500/20 dark:text-violet-300">
+              Compound (3-beat)
+            </span>
+          )}
+        </div>
+        <select
+          id={timeSigSelectId}
+          aria-label="Metronome time signature"
+          data-testid="metronome-time-signature-select"
+          disabled={!onApplyTimeSignature}
+          value={customMeterOpen || !isPresetSig ? "custom" : normalizedTimeSig}
+          onChange={(e) => {
+            const val = e.target.value;
+            if (val === "custom") {
+              setCustomMeterOpen(true);
+              return;
+            }
+            setCustomMeterOpen(false);
+            onApplyTimeSignature?.(val);
+          }}
+          className="w-full min-w-0 max-w-full box-border h-8 rounded-lg border border-stone-300 bg-white px-2.5 text-xs text-stone-900 focus:border-violet-500 focus:outline-none disabled:opacity-60 dark:border-[#27273A] dark:bg-[#09090F] dark:text-[#F5F3FF]"
+        >
+          {POPOVER_TIME_SIGNATURE_PRESETS.map((ts) => (
+            <option key={ts} value={ts}>
+              {ts}
+            </option>
+          ))}
+          <option value="custom">
+            {!isPresetSig ? `Custom (${normalizedTimeSig})` : "Custom..."}
+          </option>
+        </select>
+        {customMeterOpen && onApplyTimeSignature && (
+          <div className="flex items-center gap-1.5 pt-0.5">
+            <input
+              type="number"
+              aria-label="Custom numerator beats"
+              data-testid="metronome-custom-beats"
+              min={1}
+              max={16}
+              value={customBeatsDraft}
+              onChange={(e) => setCustomBeatsDraft(e.target.value)}
+              className="h-7 w-14 rounded border border-stone-300 bg-white px-2 text-center font-mono text-xs text-stone-900 dark:border-[#27273A] dark:bg-[#09090F] dark:text-[#F5F3FF]"
+            />
+            <span className="text-xs font-semibold text-stone-500 dark:text-[#A1A1AA]">/</span>
+            <select
+              aria-label="Custom denominator beat unit"
+              data-testid="metronome-custom-beattype"
+              value={customBeatType}
+              onChange={(e) => setCustomBeatType(Number(e.target.value))}
+              className="h-7 w-16 rounded border border-stone-300 bg-white px-1.5 font-mono text-xs text-stone-900 dark:border-[#27273A] dark:bg-[#09090F] dark:text-[#F5F3FF]"
+            >
+              {CUSTOM_BEAT_TYPES.map((bt) => (
+                <option key={bt} value={bt}>
+                  {bt}
+                </option>
+              ))}
+            </select>
+            <button
+              type="button"
+              data-testid="metronome-custom-ts-apply"
+              onClick={() => {
+                const parsedBeats = Number.parseInt(customBeatsDraft, 10);
+                const beats = Number.isFinite(parsedBeats)
+                  ? Math.max(1, Math.min(16, parsedBeats))
+                  : parsedSig.beatsPerBar;
+                setCustomBeatsDraft(String(beats));
+                onApplyTimeSignature(`${beats}/${customBeatType}`);
+              }}
+              className="h-7 flex-1 rounded border border-violet-500 bg-violet-600 px-2 text-[11px] font-medium text-white hover:bg-violet-500"
+            >
+              Apply
+            </button>
+          </div>
+        )}
       </div>
 
       {/* Metronome Options: Count-in & Click Volume */}

@@ -2755,7 +2755,24 @@ export const SheetMusicViewer = memo(function SheetMusicViewer({
     () => extractTempoMarkingsFromXml(activeXmlValue),
     [activeXmlValue],
   );
+  const extractedScoreStructure = useMemo(
+    () => (activeXmlValue ? extractScoreStructure(activeXmlValue, timeSignature) : null),
+    [activeXmlValue, timeSignature],
+  );
   const targetTempoMeasureNum = selectedTarget?.measureNumber ?? selectedMeasureNumber ?? null;
+  const effectiveScoreTimeSignature = useMemo(() => {
+    if (extractedScoreStructure?.measures.length) {
+      const matched =
+        targetTempoMeasureNum !== null
+          ? extractedScoreStructure.measures.find((m) => m.measureNumber === targetTempoMeasureNum)
+          : extractedScoreStructure.measures[0];
+      const info = matched ?? extractedScoreStructure.measures[0];
+      if (info && info.timeBeats > 0 && info.timeBeatType > 0) {
+        return `${info.timeBeats}/${info.timeBeatType}`;
+      }
+    }
+    return timeSignature;
+  }, [extractedScoreStructure, targetTempoMeasureNum, timeSignature]);
   const activeTempoInfo = useMemo(() => {
     if (extractedTempoMarkings.length === 0) return null;
     if (targetTempoMeasureNum !== null) {
@@ -2808,7 +2825,7 @@ export const SheetMusicViewer = memo(function SheetMusicViewer({
     isActiveTab,
     activeXml: activeXmlValue,
     tempoBpm: effectiveTempoBpm,
-    timeSignature,
+    timeSignature: effectiveScoreTimeSignature,
     clefMode,
     activeDuration,
     activeDotted,
@@ -4836,7 +4853,7 @@ export const SheetMusicViewer = memo(function SheetMusicViewer({
     notes.length > 0 ? notes.length : activeXml.includes("<pitch>") ? 1 : 0;
   const effectiveMeasureNums = activeXml ? getMusicXmlMeasureNumbers(activeXml) : [];
   const effectiveMeasureCount = effectiveMeasureNums.length;
-  const effectiveScoreStructure = activeXml ? extractScoreStructure(activeXml, timeSignature) : null;
+  const effectiveScoreStructure = extractedScoreStructure;
   const effectiveHasPickup =
     workspaceConfig?.hasPickup ?? effectiveScoreStructure?.hasPickup ?? false;
   const effectivePickupBeats =
@@ -5033,6 +5050,42 @@ export const SheetMusicViewer = memo(function SheetMusicViewer({
     applyXmlEdit(res.xml, selectedTarget);
   };
 
+  const handleApplyTimeSignature = (nextTimeSig: string) => {
+    const [bStr, btStr] = nextTimeSig.split("/", 2);
+    const parsedBeats = Number.parseInt((bStr || "").trim(), 10);
+    const parsedBeatType = Number.parseInt((btStr || "").trim(), 10);
+    if (!Number.isFinite(parsedBeats) || !Number.isFinite(parsedBeatType)) return;
+    const beats = Math.max(1, Math.min(16, parsedBeats));
+    const beatType = [2, 4, 8, 16].includes(parsedBeatType) ? parsedBeatType : 4;
+    const normalizedSig = `${beats}/${beatType}`;
+
+    if (effectiveMetronomeSettings.timeSignatureOverride) {
+      effectiveOnMetronomeSettingsChange({
+        ...effectiveMetronomeSettings,
+        timeSignatureOverride: null,
+      });
+    }
+
+    const firstMeasureNum = effectiveScoreStructure?.measures[0]?.measureNumber ?? 1;
+    const targetMeasure =
+      selectedTargetRef.current?.measureNumber ?? selectedMeasureNumberRef.current ?? firstMeasureNum;
+
+    if (targetMeasure === firstMeasureNum && workspaceConfig?.onTimeSignatureChange) {
+      workspaceConfig.onTimeSignatureChange(normalizedSig);
+      return;
+    }
+
+    if (!onMusicXmlChange) return;
+    applyMeterChange({
+      measureNumber: targetMeasure,
+      mode: "from_this_measure_onward",
+      beats,
+      beatType,
+      showMeterChange: true,
+      forceTruncate: true,
+    });
+  };
+
   const handleSelectDuration = (dur: EditableNoteType) => {
     setAutoDurationEnabled(false);
     setActiveDuration(dur);
@@ -5205,7 +5258,12 @@ export const SheetMusicViewer = memo(function SheetMusicViewer({
           metronomeSettings={effectiveMetronomeSettings}
           onChangeMetronomeSettings={effectiveOnMetronomeSettingsChange}
           onToggleMetronome={midiController.toggleStandaloneMetronome}
-          timeSignature={timeSignature}
+          timeSignature={effectiveScoreTimeSignature}
+          onApplyTimeSignature={
+            workspaceConfig?.onTimeSignatureChange || onMusicXmlChange
+              ? handleApplyTimeSignature
+              : undefined
+          }
         />
       </div>
 
@@ -5296,7 +5354,7 @@ export const SheetMusicViewer = memo(function SheetMusicViewer({
             scoreTitle={scoreTitle || "Untitled Score"}
             measureCount={effectiveMeasureCount}
             tempoBpm={effectiveTempoBpm}
-            timeSignature={timeSignature}
+            timeSignature={effectiveScoreTimeSignature}
             clefMode={clefMode}
             keyFifths={keyFifths}
             keyMode={keyMode}

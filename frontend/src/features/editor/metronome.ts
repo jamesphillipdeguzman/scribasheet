@@ -82,6 +82,22 @@ export function parseTimeSignature(timeSignature?: string | null): { beatsPerBar
   };
 }
 
+export function isCompoundMeter(beatsPerBar: number, beatUnit: number): boolean {
+  return beatUnit === 8 && beatsPerBar >= 6 && beatsPerBar % 3 === 0;
+}
+
+export function getMetronomeBeatAccentRole(
+  beatInBar: number,
+  beatsPerBar: number,
+  beatUnit: number,
+  accentBeatOne: boolean,
+): { isDownbeat: boolean; isCompoundSubdivision: boolean } {
+  const isDownbeat = accentBeatOne && beatInBar === 1;
+  const isCompoundSubdivision =
+    isCompoundMeter(beatsPerBar, beatUnit) && (beatInBar - 1) % 3 !== 0;
+  return { isDownbeat, isCompoundSubdivision };
+}
+
 export function resolveEffectiveTimeSignature(
   scoreTimeSignature?: string | null,
   override?: string | null,
@@ -403,7 +419,7 @@ class MetronomeEngine {
         s.scoreTimeSignature,
         s.settings.timeSignatureOverride,
       );
-      const { beatsPerBar } = parseTimeSignature(effSig);
+      const { beatsPerBar, beatUnit } = parseTimeSignature(effSig);
       const subMult = s.settings.subdivision === "eighth" ? 2 : 1;
 
       if (s.mode === "synced") {
@@ -466,13 +482,19 @@ class MetronomeEngine {
           const beatIndex = Math.floor(step / subMult);
           const isSub = step % subMult !== 0;
           const beatInBar = (beatIndex % beatsPerBar) + 1;
-          const isDownbeat = !isSub && s.settings.accentBeatOne && beatInBar === 1;
+          const accentRole = getMetronomeBeatAccentRole(
+            beatInBar,
+            beatsPerBar,
+            beatUnit,
+            s.settings.accentBeatOne,
+          );
+          const isDownbeat = !isSub && accentRole.isDownbeat;
 
           if (ctx) {
             const handle = scheduleMetronomeClickNode(ctx, ctx.currentTime + deltaRealSec, {
               sound: s.settings.sound,
               isDownbeat,
-              isSubdivision: isSub,
+              isSubdivision: isSub || accentRole.isCompoundSubdivision,
               volume: s.settings.volume,
             });
             if (handle) {
@@ -490,7 +512,11 @@ class MetronomeEngine {
 
       // Standalone or Count-in mode (real-time clock)
       const elapsedSec = Math.max(0, (performance.now() - this.standaloneStartPerfMs) / 1000);
-      const beatSec = 60 / Math.max(20, s.bpm);
+      const unitQ =
+        s.mode === "count_in"
+          ? (s.beatUnitQuarters ?? 4 / Math.max(1, beatUnit))
+          : 4 / Math.max(1, beatUnit);
+      const beatSec = unitQ * (60 / Math.max(20, s.bpm));
       const stepSec = beatSec / subMult;
       const currentStep = Math.floor(elapsedSec / stepSec);
       const maxStep = Math.floor((elapsedSec + 0.09) / stepSec);
@@ -508,13 +534,19 @@ class MetronomeEngine {
         const beatIndex = Math.floor(step / subMult);
         const isSub = step % subMult !== 0;
         const beatInBar = (beatIndex % beatsPerBar) + 1;
-        const isDownbeat = !isSub && s.settings.accentBeatOne && beatInBar === 1;
+        const accentRole = getMetronomeBeatAccentRole(
+          beatInBar,
+          beatsPerBar,
+          beatUnit,
+          s.settings.accentBeatOne,
+        );
+        const isDownbeat = !isSub && accentRole.isDownbeat;
 
         if (ctx) {
           const handle = scheduleMetronomeClickNode(ctx, ctx.currentTime + deltaSec, {
             sound: s.settings.sound,
             isDownbeat,
-            isSubdivision: isSub,
+            isSubdivision: isSub || accentRole.isCompoundSubdivision,
             volume: s.settings.volume,
           });
           if (handle) {

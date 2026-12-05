@@ -66,7 +66,7 @@ const QUICK_KEY_PRESETS: Array<{ fifths: number; mode: KeyMode; label: string }>
   { fifths: 0, mode: "minor", label: "A Minor" },
 ];
 
-const TIME_PRESETS = ["4/4", "3/4", "2/4", "6/8", "3/8", "12/8", "2/2", "5/4"];
+const TIME_PRESETS = ["4/4", "3/4", "2/4", "6/8", "9/8", "12/8", "3/8", "2/2", "5/4", "7/8"];
 
 const SIDEBAR_ITALIAN_TEMPO_MARKINGS: Array<{ label: string; bpm: number }> = [
   { label: "Largo", bpm: 50 },
@@ -674,7 +674,10 @@ export function NotationInspectorSidebar({
                     onChange={(e) => onTimeSignatureChange(e.target.value)}
                     className="h-7 w-full rounded border border-stone-300 bg-white px-2 text-xs text-stone-900 dark:border-[#27273A] dark:bg-[#181825] dark:text-[#F5F3FF]"
                   >
-                    {TIME_PRESETS.map((ts) => (
+                    {(TIME_PRESETS.includes(timeSignature)
+                      ? TIME_PRESETS
+                      : [timeSignature, ...TIME_PRESETS]
+                    ).map((ts) => (
                       <option key={ts} value={ts}>
                         {ts}
                       </option>
