@@ -19,6 +19,10 @@ import {
 import { type KeyMode } from "@/lib/keySignature";
 import { type ExportFormatId } from "@/features/editor/ExportCenter";
 import { type KeyChangeAction, KeySignatureControl } from "@/features/editor/KeySignatureControl";
+import {
+  STRING_MODULATOR_PRESETS,
+  type StringModulatorPresetId,
+} from "@/features/editor/violinCelloModulator";
 
 export type NotationInspectorTab = "palettes" | "setup" | "properties";
 export type PaletteAccordionSection =
@@ -137,6 +141,8 @@ export interface NotationMenuBarProps {
   hasMultiVoiceInScore?: boolean;
   onMergeVoicesSelection?: () => void;
   onMergeVoicesScore?: () => void;
+  stringModulatorPreset?: StringModulatorPresetId;
+  onSelectStringModulatorPreset?: (presetId: StringModulatorPresetId) => void;
 }
 
 function cleanItems(
@@ -240,6 +246,8 @@ export function NotationMenuBar({
   hasMultiVoiceInScore = false,
   onMergeVoicesSelection,
   onMergeVoicesScore,
+  stringModulatorPreset,
+  onSelectStringModulatorPreset,
 }: NotationMenuBarProps) {
   const [openMenu, setOpenMenu] = useState<MenuDefinition["id"] | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -561,6 +569,18 @@ export function NotationMenuBar({
         disabled: !canEdit || !hasMultiVoiceInScore,
         onSelect: onMergeVoicesScore,
       },
+      onSelectStringModulatorPreset && {
+        id: "sep-tools-modulator",
+        separator: true as const,
+      },
+      ...(onSelectStringModulatorPreset
+        ? STRING_MODULATOR_PRESETS.map((preset) => ({
+            id: `tools-modulator-${preset.id}`,
+            label: `String Modulator: ${preset.label}`,
+            checked: stringModulatorPreset === preset.id,
+            onSelect: () => onSelectStringModulatorPreset(preset.id),
+          }))
+        : []),
     ]);
 
     const allDefs: MenuDefinition[] = [
@@ -620,6 +640,8 @@ export function NotationMenuBar({
     onRemoveSelectedMeasures,
     onResetZoom,
     onSelectAllMeasures,
+    onSelectStringModulatorPreset,
+    stringModulatorPreset,
     onToggleChordSymbols,
     onToggleFollowCursor,
     onToggleMetronome,

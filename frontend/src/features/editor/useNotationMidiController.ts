@@ -1,10 +1,19 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { clampKeyFifths, spellMidiPitch } from "@/lib/keySignature";
+import { clampKeyFifths, type KeyMode, spellMidiPitch } from "@/lib/keySignature";
 import {
   clampGrandStaffSplitMidi,
   loadGrandStaffSplitMidi,
   saveGrandStaffSplitMidi,
 } from "@/features/editor/grandStaffRouting";
+import {
+  createViolinStringModulator,
+  getCapturedPitchesForModulator,
+  loadStringModulatorSettings,
+  saveStringModulatorSettings,
+  type StringModulatorPresetId,
+  type StringModulatorSettings,
+  type ViolinStringModulatorHandle,
+} from "@/features/editor/violinCelloModulator";
 import { createLivePitchNoteTracker, type LivePitchFrameResult } from "@/utils/livePitchNoteTracker";
 import { acquireExclusiveMic, releaseExclusiveMic } from "@/utils/micCoordinator";
 import { DEFAULT_TUNER_FFT_SIZE } from "@/utils/pitchTuner";
@@ -89,6 +98,12 @@ export function extractKeyFifthsFromXml(xml: string | null | undefined): number 
   return clampKeyFifths(Number.parseInt(match[1], 10));
 }
 
+export function extractKeyModeFromXml(xml: string | null | undefined): KeyMode {
+  if (!xml) return "major";
+  const match = xml.match(/<mode>\s*(minor|major)\s*<\/mode>/i);
+  return match && match[1].toLowerCase() === "minor" ? "minor" : "major";
+}
+
 function formatLiveMicError(err: unknown): string {
   const errName =
     err && typeof err === "object" && "name" in err ? String((err as { name: unknown }).name) : "";
@@ -158,6 +173,33 @@ export function useNotationMidiController({
   const [isRecording, setIsRecording] = useState<boolean>(false);
   const [countInEnabled, setCountInEnabled] = useState<boolean>(false);
   const [countingIn, setCountingIn] = useState<boolean>(false);
+  const [modulatorSettings, setModulatorSettings] = useState<StringModulatorSettings>(() =>
+    loadStringModulatorSettings(),
+  );
+  const modulatorSettingsRef = useRef(modulatorSettings);
+  modulatorSettingsRef.current = modulatorSettings;
+
+  const setStringModulatorPreset = useCallback((presetId: StringModulatorPresetId) => {
+    setModulatorSettings((prev) => {
+      const next = { ...prev, presetId };
+      saveStringModulatorSettings(next);
+      return next;
+    });
+  }, []);
+
+  const setHarmonyBlend = useCallback((blend: number) => {
+    const clamped = Math.max(0, Math.min(1, Number.isFinite(blend) ? blend : 0.45));
+    setModulatorSettings((prev) => {
+      const next = { ...prev, harmonyBlend: clamped };
+      saveStringModulatorSettings(next);
+      return next;
+    });
+  }, []);
+
+  const resetStringModulator = useCallback(() => {
+    setStringModulatorPreset("violin_natural");
+  }, [setStringModulatorPreset]);
+
   const [snapMode, setSnapMode] = useState<SnapGridMode>("1/16");
   const [targetStaff, setTargetStaff] = useState<1 | 2>(1);
   const [singleStaffLock, setSingleStaffLock] = useState<boolean>(false);
@@ -223,6 +265,9 @@ export function useNotationMidiController({
   const keyFifths = useMemo(() => extractKeyFifthsFromXml(activeXml), [activeXml]);
   const keyFifthsRef = useRef(keyFifths);
   keyFifthsRef.current = keyFifths;
+  const keyMode = useMemo(() => extractKeyModeFromXml(activeXml), [activeXml]);
+  const keyModeRef = useRef(keyMode);
+  keyModeRef.current = keyMode;
 
   const activeXmlRef = useRef(activeXml);
   activeXmlRef.current = activeXml;
@@ -292,19 +337,43 @@ export function useNotationMidiController({
   timeSignatureRef.current = timeSignature;
 
   const micSessionTokenRef = useRef(0);
+  const micActiveModulatedPitchesRef = useRef<Map<number, number[]>>(new Map());
   const micResourcesRef = useRef<{
     audioCtx: AudioContext | null;
     stream: MediaStream | null;
     sourceNode: MediaStreamAudioSourceNode | null;
     analyser: AnalyserNode | null;
+    modulator: ViolinStringModulatorHandle | null;
+    monitorGain: GainNode | null;
     rafId: number | null;
   }>({
     audioCtx: null,
     stream: null,
     sourceNode: null,
     analyser: null,
+    modulator: null,
+    monitorGain: null,
     rafId: null,
   });
+
+  useEffect(() => {
+    const mod = micResourcesRef.current.modulator;
+    if (mod) {
+      mod.applyPreset(modulatorSettings.presetId, modulatorSettings.harmonyBlend);
+    }
+  }, [modulatorSettings.presetId, modulatorSettings.harmonyBlend]);
+
+  useEffect(() => {
+    const mon = micResourcesRef.current.monitorGain;
+    const ctx = micResourcesRef.current.audioCtx;
+    if (!mon || !ctx) return;
+    const target = monitorEnabled ? 1.0 : 0.0;
+    if (typeof mon.gain.setTargetAtTime === "function") {
+      mon.gain.setTargetAtTime(target, ctx.currentTime || 0, 0.015);
+    } else {
+      mon.gain.value = target;
+    }
+  }, [monitorEnabled]);
   const micAcceptedTimerRef = useRef<number | null>(null);
   const pitchTrackerRef = useRef(createLivePitchNoteTracker({ confidenceThreshold: 0.8 }));
 
@@ -420,7 +489,8 @@ export function useNotationMidiController({
       });
       if (epoch !== recordingEpochRef.current) return;
       const effectiveClefMode: PlaygroundClefMode =
-        micActiveRef.current || recordingUsedMicRef.current ? "treble" : clefModeRef.current;
+        clefModeRef.current ??
+        (micActiveRef.current || recordingUsedMicRef.current ? "treble" : "grand");
       const nextXml = mergeLiveMidiRecordingIntoXml(baseXml, quantized, {
         tempoBpm: tempoBpmRef.current,
         timeSignature: timeSignatureRef.current,
@@ -505,7 +575,8 @@ export function useNotationMidiController({
           splitPointMidi: splitPointMidiRef.current,
         });
         const effectiveClefMode: PlaygroundClefMode =
-          micActiveRef.current || recordingUsedMicRef.current ? "treble" : clefMode;
+          clefMode ??
+          (micActiveRef.current || recordingUsedMicRef.current ? "treble" : "grand");
         const nextXml = mergeLiveMidiRecordingIntoXml(baseXml, quantized, {
           tempoBpm: fixedTempoBpm,
           timeSignature,
@@ -659,8 +730,22 @@ export function useNotationMidiController({
   const handleMicFrame = useCallback((frame: LivePitchFrameResult) => {
     for (const ev of frame.events) {
       if (ev.type === "noteOn") {
-        const spelled = spellMidiPitch(ev.midi, keyFifthsRef.current);
-        setMicAcceptedLabel(spelled.label);
+        const capturedPitches = getCapturedPitchesForModulator(
+          ev.midi,
+          modulatorSettingsRef.current.presetId,
+          keyFifthsRef.current,
+          keyModeRef.current,
+        );
+        micActiveModulatedPitchesRef.current.set(ev.midi, capturedPitches);
+        const primaryPitch = capturedPitches[0] ?? ev.midi;
+        const spelled = spellMidiPitch(primaryPitch, keyFifthsRef.current);
+        setMicAcceptedLabel(
+          capturedPitches.length > 1
+            ? capturedPitches
+                .map((p) => spellMidiPitch(p, keyFifthsRef.current).label)
+                .join(" + ")
+            : spelled.label,
+        );
         if (micAcceptedTimerRef.current !== null && typeof window !== "undefined") {
           window.clearTimeout(micAcceptedTimerRef.current);
         }
@@ -672,28 +757,41 @@ export function useNotationMidiController({
 
         if (isRecordingRef.current && !countingInRef.current) {
           recordingUsedMicRef.current = true;
-          handleNoteOnRef.current(ev.midi, ev.velocity);
+          for (const p of capturedPitches) {
+            handleNoteOnRef.current(p, ev.velocity);
+          }
         } else if (stepInputEnabledRef.current && activeXmlRef.current) {
           if (monitorEnabledRef.current) {
-            midiSynth.startSustainedNote(ev.midi, ev.velocity, 0.85, 0);
+            for (const p of capturedPitches) {
+              midiSynth.startSustainedNote(p, ev.velocity, 0.85, 0);
+            }
           }
           const res = insertStepMidiNotesIntoXml(activeXmlRef.current, {
-            pitchesMidi: restInputModeRef.current ? [] : [ev.midi],
+            pitchesMidi: restInputModeRef.current ? [] : capturedPitches,
             durationType: activeDurationRef.current,
             dotted: activeDottedRef.current,
             isRest: restInputModeRef.current,
             voice: activeVoiceRef.current,
-            staffNumber: 1,
+            staffNumber: clefModeRef.current === "bass" ? 2 : targetStaffRef.current,
+            clefMode: clefModeRef.current,
+            singleStaffLock: singleStaffLockRef.current,
+            splitPointMidi: splitPointMidiRef.current,
             cursorTarget: selectedTargetRef.current,
           });
           if (res) {
             onCommitXmlRef.current(res.xml, res.nextCursorTarget);
           }
         } else if (monitorEnabledRef.current) {
-          midiSynth.startSustainedNote(ev.midi, ev.velocity, 0.85, 0);
+          for (const p of capturedPitches) {
+            midiSynth.startSustainedNote(p, ev.velocity, 0.85, 0);
+          }
         }
       } else if (ev.type === "noteOff") {
-        handleNoteOffRef.current(ev.midi);
+        const activeList = micActiveModulatedPitchesRef.current.get(ev.midi) ?? [ev.midi];
+        micActiveModulatedPitchesRef.current.delete(ev.midi);
+        for (const p of activeList) {
+          handleNoteOffRef.current(p);
+        }
       }
     }
   }, []);
@@ -716,7 +814,20 @@ export function useNotationMidiController({
       }
     }
     pitchTrackerRef.current.reset();
+    micActiveModulatedPitchesRef.current.clear();
 
+    if (res.modulator) {
+      res.modulator.dispose();
+      res.modulator = null;
+    }
+    if (res.monitorGain) {
+      try {
+        res.monitorGain.disconnect();
+      } catch {
+        // Ignore disconnect error
+      }
+      res.monitorGain = null;
+    }
     if (res.sourceNode) {
       try {
         res.sourceNode.disconnect();
@@ -869,11 +980,24 @@ export function useNotationMidiController({
         analyser.smoothingTimeConstant = 0;
         sourceNode.connect(analyser);
 
+        const modulator = createViolinStringModulator(audioCtx);
+        modulator.applyPreset(
+          modulatorSettingsRef.current.presetId,
+          modulatorSettingsRef.current.harmonyBlend,
+        );
+        const monitorGain = audioCtx.createGain();
+        monitorGain.gain.value = monitorEnabledRef.current ? 1.0 : 0.0;
+        sourceNode.connect(modulator.input);
+        modulator.output.connect(monitorGain);
+        monitorGain.connect(audioCtx.destination);
+
         micResourcesRef.current = {
           audioCtx,
           stream,
           sourceNode,
           analyser,
+          modulator,
+          monitorGain,
           rafId: null,
         };
         pitchTrackerRef.current.reset();
@@ -894,6 +1018,12 @@ export function useNotationMidiController({
             sampleBuffer,
             activeCtx.sampleRate,
             nowTs,
+          );
+          micResourcesRef.current.modulator?.updateDetectedPitch(
+            frame.detectedMidi,
+            frame.confidence,
+            keyFifthsRef.current,
+            keyModeRef.current,
           );
           if (frame.events.length > 0) {
             handleMicFrame(frame);
@@ -1155,6 +1285,12 @@ export function useNotationMidiController({
     keyFifths,
     startMicInput,
     stopMicInput,
+    handleMicFrame,
+    stringModulatorPreset: modulatorSettings.presetId,
+    setStringModulatorPreset,
+    harmonyBlend: modulatorSettings.harmonyBlend,
+    setHarmonyBlend,
+    resetStringModulator,
   };
 }
 

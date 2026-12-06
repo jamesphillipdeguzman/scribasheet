@@ -5043,6 +5043,8 @@ export const SheetMusicViewer = memo(function SheetMusicViewer({
     onMergeVoicesScore: onMusicXmlChange
       ? () => handleMergeVoices("score")
       : undefined,
+    stringModulatorPreset: midiController.stringModulatorPreset,
+    onSelectStringModulatorPreset: midiController.setStringModulatorPreset,
   };
 
   if (payloadStatus === "empty" && !musicxml?.trim()) {

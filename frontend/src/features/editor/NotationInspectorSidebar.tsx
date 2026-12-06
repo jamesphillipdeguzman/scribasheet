@@ -35,6 +35,10 @@ import {
   GRAND_STAFF_SPLIT_PRESETS,
   isGrandStaffAutoSplitActive,
 } from "@/features/editor/grandStaffRouting";
+import {
+  getStringModulatorPreset,
+  STRING_MODULATOR_PRESETS,
+} from "@/features/editor/violinCelloModulator";
 import { formatMeasureRanges } from "@/features/editor/measureSelectionUtils";
 import {
   type EditableNoteType,
@@ -914,6 +918,100 @@ export function NotationInspectorSidebar({
                     <Circle className="h-2.5 w-2.5 fill-current" />
                     Record MIDI
                   </button>
+                )}
+              </div>
+
+              {/* Live Violin / String & Harmony Modulator */}
+              <div
+                data-testid="violin-modulator-panel"
+                className="space-y-2 rounded-lg border border-stone-200 bg-stone-50/90 p-2 dark:border-[#27273A] dark:bg-[#09090F]"
+              >
+                <div className="flex items-center justify-between gap-1.5">
+                  <span className="text-[10px] font-semibold uppercase tracking-wider text-stone-600 dark:text-[#A1A1AA]">
+                    Live Violin / String Modulator
+                  </span>
+                  {midiController.stringModulatorPreset !== "violin_natural" && (
+                    <button
+                      type="button"
+                      data-testid="modulator-reset-btn"
+                      onClick={midiController.resetStringModulator}
+                      className="rounded border border-stone-300 bg-white px-1.5 py-0.5 text-[10px] font-medium text-stone-700 hover:bg-stone-100 dark:border-[#27273A] dark:bg-[#181825] dark:text-[#E4E4F0] dark:hover:bg-white/10"
+                    >
+                      Bypass / Reset to Violin
+                    </button>
+                  )}
+                </div>
+
+                <div className="space-y-1">
+                  <div className="text-[10px] font-medium text-stone-500 dark:text-[#8E8EA8]">
+                    Solo Voicings (Wet Only)
+                  </div>
+                  <div className="grid grid-cols-2 gap-1">
+                    {STRING_MODULATOR_PRESETS.filter((p) => p.category === "solo").map((preset) => (
+                      <button
+                        key={preset.id}
+                        type="button"
+                        data-testid={`modulator-preset-${preset.id}`}
+                        aria-pressed={midiController.stringModulatorPreset === preset.id}
+                        onClick={() => midiController.setStringModulatorPreset(preset.id)}
+                        className={chipBtn(
+                          midiController.stringModulatorPreset === preset.id,
+                          false,
+                        )}
+                      >
+                        {preset.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="space-y-1">
+                  <div className="text-[10px] font-medium text-stone-500 dark:text-[#8E8EA8]">
+                    Live String Harmony Duets
+                  </div>
+                  <div className="grid grid-cols-1 gap-1">
+                    {STRING_MODULATOR_PRESETS.filter((p) => p.category === "duet").map((preset) => (
+                      <button
+                        key={preset.id}
+                        type="button"
+                        data-testid={`modulator-preset-${preset.id}`}
+                        aria-pressed={midiController.stringModulatorPreset === preset.id}
+                        onClick={() => midiController.setStringModulatorPreset(preset.id)}
+                        className={`${chipBtn(
+                          midiController.stringModulatorPreset === preset.id,
+                          false,
+                        )} justify-start`}
+                      >
+                        {preset.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                {getStringModulatorPreset(midiController.stringModulatorPreset).category ===
+                  "duet" && (
+                  <label className="block space-y-1 pt-0.5">
+                    <div className="flex items-center justify-between text-[10px] text-stone-600 dark:text-[#A1A1AA]">
+                      <span>Harmony Blend</span>
+                      <span className="font-mono font-semibold text-stone-900 dark:text-[#F5F3FF]">
+                        {Math.round((1 - midiController.harmonyBlend) * 100)}% Violin /{" "}
+                        {Math.round(midiController.harmonyBlend * 100)}% Companion
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      aria-label="Harmony blend"
+                      data-testid="modulator-harmony-blend"
+                      min={0}
+                      max={100}
+                      step={1}
+                      value={Math.round(midiController.harmonyBlend * 100)}
+                      onChange={(e) =>
+                        midiController.setHarmonyBlend(Number(e.target.value) / 100)
+                      }
+                      className="w-full accent-violet-600 cursor-pointer"
+                    />
+                  </label>
                 )}
               </div>
 
